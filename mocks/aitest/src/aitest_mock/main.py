@@ -282,7 +282,7 @@ def log_download(
             if file.is_file():
                 items.append(
                     {
-                        "path": str(file.relative_to(_LOGS_ROOT)),
+                        "path": file.relative_to(_LOGS_ROOT).as_posix(),
                         "size_bytes": file.stat().st_size,
                     }
                 )

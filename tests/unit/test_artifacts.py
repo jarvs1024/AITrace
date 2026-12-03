@@ -4,7 +4,6 @@ import json
 from pathlib import Path
 
 from aitrace.cleaning.artifacts import ArtifactWriter
-
 from aitrace.cleaning.slicer import Slice, Slices
 
 

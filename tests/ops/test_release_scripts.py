@@ -3,7 +3,17 @@ from __future__ import annotations
 import os
 import stat
 import subprocess
+import sys
 from pathlib import Path
+
+import pytest
+
+# 发布脚本（upgrade.sh / rollback.sh / install_release.sh）面向 Linux 生产环境，
+# Windows 内核无法直接 exec shell 脚本，整组测试仅在 POSIX 平台执行。
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="发布脚本测试面向 Linux 生产环境，Windows 不适用",
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = ROOT / "deploy" / "scripts"

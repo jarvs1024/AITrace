@@ -37,20 +37,25 @@ def test_unknown_product_falls_back_to_default() -> None:
 
 
 def test_duplicate_product_across_domains_is_rejected(tmp_path: Path) -> None:
-    (tmp_path / "default.yaml").write_text(DOMAINS.joinpath("default.yaml").read_text())
+    default_yaml = (DOMAINS / "default.yaml").read_text(encoding="utf-8")
+    (tmp_path / "default.yaml").write_text(default_yaml, encoding="utf-8")
     for name in ("enterprise", "consumer", "cxl"):
-        (tmp_path / f"{name}.yaml").write_text(DOMAINS.joinpath(f"{name}.yaml").read_text())
-    data = yaml.safe_load((DOMAINS / "consumer.yaml").read_text())
+        profile_yaml = (DOMAINS / f"{name}.yaml").read_text(encoding="utf-8")
+        (tmp_path / f"{name}.yaml").write_text(profile_yaml, encoding="utf-8")
+    data = yaml.safe_load((DOMAINS / "consumer.yaml").read_text(encoding="utf-8"))
     data["product_ids"] = ["ssd_9560"]
-    (tmp_path / "consumer.yaml").write_text(yaml.safe_dump(data, allow_unicode=True))
-    (tmp_path / "registry.yaml").write_text((DOMAINS / "registry.yaml").read_text())
+    (tmp_path / "consumer.yaml").write_text(
+        yaml.safe_dump(data, allow_unicode=True), encoding="utf-8"
+    )
+    registry_yaml = (DOMAINS / "registry.yaml").read_text(encoding="utf-8")
+    (tmp_path / "registry.yaml").write_text(registry_yaml, encoding="utf-8")
     with pytest.raises(ProfileConfigError) as caught:
         load_profiles(tmp_path)
     assert "重复" in str(caught.value)
 
 
 def test_write_command_is_rejected_from_probe_whitelist() -> None:
-    data = yaml.safe_load((DOMAINS / "enterprise.yaml").read_text())
+    data = yaml.safe_load((DOMAINS / "enterprise.yaml").read_text(encoding="utf-8"))
     data["probe_whitelist"] = ["nvme format /dev/nvme0"]
     with pytest.raises(ValidationError) as caught:
         DomainProfile.model_validate(data)
@@ -58,7 +63,7 @@ def test_write_command_is_rejected_from_probe_whitelist() -> None:
 
 
 def test_confidence_weights_must_sum_to_one() -> None:
-    data = yaml.safe_load((DOMAINS / "enterprise.yaml").read_text())
+    data = yaml.safe_load((DOMAINS / "enterprise.yaml").read_text(encoding="utf-8"))
     data["confidence_weights"]["reference_hit"] = 0.5
     with pytest.raises(ValidationError) as caught:
         DomainProfile.model_validate(data)
@@ -66,6 +71,7 @@ def test_confidence_weights_must_sum_to_one() -> None:
 
 
 def test_version_changes_when_profile_changes() -> None:
-    base = DomainProfile.model_validate(yaml.safe_load((DOMAINS / "enterprise.yaml").read_text()))
+    enterprise = yaml.safe_load((DOMAINS / "enterprise.yaml").read_text(encoding="utf-8"))
+    base = DomainProfile.model_validate(enterprise)
     changed = base.model_copy(update={"analysis_focus": "不同的分析侧重"})
     assert profile_version(base) != profile_version(changed)
