@@ -28,20 +28,26 @@ def extract_json(text: str) -> dict[str, Any]:
     try:
         data = json.loads(candidate)
     except json.JSONDecodeError:
-        # 真实 SDK 输出常为「散文 + 纯 JSON」：回退取首个 { 到末个 } 的子串解析。
-        start, end = candidate.find("{"), candidate.rfind("}")
-        if start == -1 or end <= start:
+        # 真实模型输出常为「散文 + JSON」甚至「草稿 JSON + 终稿 JSON」连排（尾随
+        # 内容令 json.loads 报 Extra data）：逐个顶层 { 用 raw_decode 试解析，取
+        # 最后一个完整对象——草稿在前、终稿在后。
+        decoder = json.JSONDecoder()
+        data = None
+        pos = candidate.find("{")
+        while pos != -1:
+            try:
+                value, consumed = decoder.raw_decode(candidate[pos:])
+            except json.JSONDecodeError:
+                pos = candidate.find("{", pos + 1)
+                continue
+            if isinstance(value, dict):
+                data = value
+            pos = candidate.find("{", pos + consumed)
+        if data is None:
             raise ConclusionValidationError(
                 "AI 输出解析失败：输出中未找到 JSON 对象，"
                 f"当前输出前 200 字：{text[:200]}；要求：AI 必须输出契约约定的 JSON 对象"
             ) from None
-        try:
-            data = json.loads(candidate[start : end + 1])
-        except json.JSONDecodeError as exc:
-            raise ConclusionValidationError(
-                f"AI 输出解析失败：输出不是合法 JSON（{exc.msg}），"
-                "要求：AI 必须只输出契约约定的 JSON 对象"
-            ) from exc
     if not isinstance(data, dict):
         raise ConclusionValidationError(
             "AI 输出解析失败：JSON 顶层必须是对象；当前值类型："

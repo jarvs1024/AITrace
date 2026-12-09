@@ -49,6 +49,23 @@ def test_master_prompt_isolates_raw_log_and_hint_blocks() -> None:
     assert "SN-1" in prompt
 
 
+def test_master_prompt_includes_slice_manifest_with_hashes() -> None:
+    # 输出契约要求 evidence.slice_hash 引用真实 L1 切片 SHA-256：
+    # 提示词必须把切片清单（文件名 + 哈希）呈现给模型，否则模型无从得知只能回 None，
+    # 实测导致 VALIDATION_FAILED（CASE-1042 两轮全挂于此）。
+    digest = "a" * 64
+    prompt = build_master_prompt(
+        _ctx(
+            referenced_logs=(
+                {"name": "error_window.txt", "hash": digest, "size_bytes": 1234},
+            ),
+        )
+    )
+    assert "error_window.txt" in prompt
+    assert digest in prompt
+    assert "SHA-256" in prompt
+
+
 def test_master_prompt_contains_category_closed_set() -> None:
     prompt = build_master_prompt(_ctx())
     for cat in ("TEST_ENV_ERROR", "FW_DEFECT", "SCRIPT_ISSUE", "HW_DEFECT", "OTHER"):

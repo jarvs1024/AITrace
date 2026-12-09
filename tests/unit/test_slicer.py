@@ -37,6 +37,16 @@ def test_small_logs_full_retained() -> None:
     slices = _slices()
     assert slices.full is True
     assert slices.shrinks == []
+    # 小日志全量保留：正文必须作为 error_window 切片交付 AI。
+    # 否则提示词要求引用切片 SHA-256，而 AI 手里没有任何日志正文
+    #（实测模型只能回空证据或 slice_hash=None，被校验拒绝判 FAILED）。
+    assert slices.error_window is not None
+    expected_lines = sum(
+        len(load_golden(name).splitlines()) for name in ("test", "uart", "dmesg", "scheduler")
+    )
+    assert len(slices.error_window.lines) == expected_lines
+    assert any(line.startswith("test:") for line in slices.error_window.lines)
+    assert any(line.startswith("uart:") for line in slices.error_window.lines)
 
 
 def test_error_window_covers_anchor_plus_minus() -> None:

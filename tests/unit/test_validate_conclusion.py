@@ -74,3 +74,17 @@ def test_extract_json_strips_code_fences_and_prose() -> None:
 def test_extract_json_invalid_raises_chinese_error() -> None:
     with pytest.raises(ConclusionValidationError, match="JSON"):
         extract_json("没有 JSON 输出")
+
+
+def test_extract_json_takes_last_object_when_extra_data_follows() -> None:
+    # 真实模型（GLM-5.3-Flash）会先给草稿再给终稿：JSON 连排或尾随散文都取最后一个完整对象
+    assert extract_json('{"root_cause_category": "OTHER"}{"root_cause_category": "FW_DEFECT"}') == {
+        "root_cause_category": "FW_DEFECT"
+    }
+    assert (
+        extract_json('{"root_cause_category": "OTHER"} 以上为初步判断。')
+        == {"root_cause_category": "OTHER"}
+    )
+    assert extract_json("结论：\n{\"root_cause_category\": \"HW_DEFECT\"}\n补充说明。") == {
+        "root_cause_category": "HW_DEFECT"
+    }

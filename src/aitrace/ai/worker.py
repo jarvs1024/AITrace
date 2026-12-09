@@ -27,7 +27,7 @@ from aitrace.ai.prompts import (
     hints_from_task_payload,
     load_l1_artifacts,
 )
-from aitrace.ai.qoder import QoderEvent, TokenExpiredError
+from aitrace.ai.qoder import QoderEvent, TokenExpiredError, classify_sdk_exception
 from aitrace.ai.token_client import TokenFetchClient, TokenFetchError, TokenGrant
 from aitrace.ai.validate import (
     ConclusionValidationError,
@@ -66,6 +66,16 @@ class _PauseAndRetry(Exception):
     def __init__(self, exc: TokenFetchError) -> None:
         super().__init__(exc.message)
         self.exc = exc
+
+
+class _Transient(Exception):
+    """SDK 瞬态失败（初始化超时 / CLI 崩溃 / 网关 5xx / 模型行为熔断）：
+    走队列退避重试（max_attempts 封顶），不暂停队列也不判死轮次。"""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
 
 
 def _mark_round_failed(session: Session, task: TaskQueue, now: datetime) -> None:
@@ -136,6 +146,14 @@ class AIWorker:
                 code=exc.exc.code,
                 message=exc.exc.message,
                 settings=self._settings,
+            )
+        except _Transient as exc:
+            queue.retry(
+                task.task_id,
+                task.lease_owner or "",
+                task.lease_generation,
+                now,
+                error={"code": exc.code, "message": exc.message},
             )
         except _Terminal as exc:
             queue.finish(
@@ -378,6 +396,11 @@ class AIWorker:
                 else f"SDK 报告令牌认证失败，任务重排并暂停队列：{exc}"
             )
             raise _PauseAndRetry(TokenFetchError("TOKEN_EXPIRED", message, retryable=True)) from exc
+        except RuntimeError as exc:
+            # SDK 瞬态失败（初始化超时 / CLI exit 1 / 网关 5xx / 模型行为熔断）：
+            # 本机实测同配置偶发失败、复跑即过，重试比终态失败更贴近真实可用性。
+            classified = classify_sdk_exception(exc)
+            raise _Transient(classified["code"], str(exc)) from exc
 
     def _load_profile(self, session: Session, domain_id: str) -> DomainProfile:
         row = session.get(Profile, domain_id)
@@ -448,6 +471,7 @@ class AIWorker:
             hints=hints_from_task_payload(task.payload or {}),
             batch_context=batch_context,
             memory_hits=memory_hits,
+            referenced_logs=tuple(artifacts.referenced_logs),
         )
 
     def _reference_from_hit(self, hit: MemoryHit | None, batch: Batch | None) -> ReferenceHit:

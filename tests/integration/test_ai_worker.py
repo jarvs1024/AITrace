@@ -326,6 +326,45 @@ def test_worker_jit_retryable_pauses_and_retries(db_session, tmp_path) -> None:
     assert any(c.payload["event"] == "QUEUE_STATE" for c in cb)
 
 
+class _ExplodingAdapter:
+    def __init__(self, message: str) -> None:
+        self._message = message
+
+    def stream(self, token, prompt, *, cwd, on_auth_expired=None, subagents=()):
+        async def _gen():
+            raise RuntimeError(self._message)
+            yield None  # 不可达：仅为使闭包成为异步生成器
+
+        return _gen()
+
+
+def test_worker_transient_sdk_error_retries_without_pause(db_session, tmp_path) -> None:
+    task, base = _seed(db_session, tmp_path)
+    worker = AIWorker(
+        settings=AISettings(edition="fake"),
+        aitest=AitestSettings(read_token="secret"),
+        adapter=_ExplodingAdapter(
+            "Qoder SDK 调用失败：SDK_ERROR Command failed with exit code 1 (exit code: 1)"
+        ),
+        token_transport=_grant_transport(200, _ok_grant()),
+        base_dir=base,
+        query_timeout=60.0,
+        ids=UuidIdGenerator(),
+    )
+    done = worker.run_once(db_session, _NOW, "ai-worker-1")
+    assert done == 1
+    db_session.refresh(task)
+    assert task.queue_state == QueueState.READY.value
+    assert task.attempts == 1
+    assert task.error["code"] == "SDK_ERROR"
+    assert task.next_retry_at is not None
+    user_row = db_session.execute(select(UserQueue)).scalar_one()
+    assert user_row.state == "ACTIVE"
+    round_row = db_session.execute(select(Round).where(Round.round_id == "r1")).scalar_one()
+    assert round_row.round_status == "RUNNING"
+    assert round_row.stage == Stage.AI_CLASSIFYING.value
+
+
 def test_worker_invalid_output_fails_task(db_session, tmp_path) -> None:
     task, base = _seed(db_session, tmp_path)
     bad = _json_events({"root_cause_category": "MADE_UP", "root_cause_detail": "x"})

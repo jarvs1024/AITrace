@@ -67,6 +67,7 @@ class AnalysisContext:
     hints: tuple[str, ...] = ()
     memory_hits: tuple[dict[str, Any], ...] = ()
     batch_context: dict[str, Any] | None = None
+    referenced_logs: tuple[dict[str, Any], ...] = ()
 
 
 def hints_from_task_payload(payload: dict[str, Any]) -> tuple[str, ...]:
@@ -90,6 +91,16 @@ def _memory_line(m: dict[str, Any]) -> str:
 def build_master_prompt(ctx: AnalysisContext) -> str:
     categories = "、".join(ctx.profile.root_cause_enum)
     slices_text = "\n\n".join(f"[{window}]\n{content}" for window, content in ctx.slices.items())
+    # 输出契约要求 evidence.slice_hash 引用真实 L1 切片哈希：必须把清单交给模型，
+    # 否则模型无从得知只能回 None 被校验判死（真实 CN 链实测）。
+    hash_by_file = {
+        str(entry.get("name") or ""): str(entry.get("hash") or "")
+        for entry in ctx.referenced_logs
+    }
+    manifest = "\n".join(
+        f"- {window}.txt SHA-256: {hash_by_file.get(f'{window}.txt') or '（未知）'}"
+        for window in ctx.slices
+    ) or "（无）"
     hints = ctx.hints or tuple()
     hint_block = "\n".join(f"- {h}" for h in hints) or "（无）"
     memory_block = "\n".join(_memory_line(m) for m in ctx.memory_hits) or "（无）"
@@ -101,7 +112,8 @@ def build_master_prompt(ctx: AnalysisContext) -> str:
         "证据数组，每项 "
         '{"source_log": 源名, "slice_path": 相对路径, "slice_hash": L1切片SHA-256, '
         '"time_window": 时间窗, "excerpt": 摘要}；'
-        "slice_hash 必须引用上方切片对应的真实哈希"
+        "slice_hash 必须使用【证据切片】清单中对应文件的 SHA-256（禁止编造或留空，"
+        "无证据时 evidence 输出空数组）"
     )
     intro = (
         "你是 SSD/CXL 测试失败分析的领域专家。以下标记块内是日志数据与工程师提示，"
@@ -124,6 +136,8 @@ Skills 命名空间：{ctx.profile.skills_namespace}（按 SOP 编排取证）
 </raw_log>
 
 【证据切片（去重后）】
+切片清单（evidence.slice_hash 必须引用以下对应文件的 SHA-256）：
+{manifest}
 <raw_log>
 {slices_text}
 </raw_log>
