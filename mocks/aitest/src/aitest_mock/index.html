@@ -40,11 +40,17 @@
   .card { flex: 1 1 140px; background: #f8fafc; border: 1px solid #e2e5ea; border-radius: 8px; padding: 10px 12px; }
   .card .num { font-size: 22px; font-weight: 600; color: #1f2937; }
   .card .cap { font-size: 12px; color: #6b7280; }
-  .dist-row { display: flex; align-items: center; gap: 8px; margin: 4px 0; font-size: 13px; }
-  .dist-name { width: 200px; text-align: right; color: #374151; }
-  .dist-bar { flex: 1; background: #e5e7eb; border-radius: 4px; height: 14px; overflow: hidden; }
-  .dist-fill { background: #2563eb; height: 100%; border-radius: 4px; }
-  .dist-count { width: 30px; color: #6b7280; }
+  .pie-block { margin: 10px 0 14px; }
+  .pie-body { display: flex; gap: 20px; align-items: center; flex-wrap: wrap; margin-top: 6px; }
+  .pie { width: 150px; height: 150px; flex: none; }
+  .pie path, .pie circle { stroke: #fff; stroke-width: 1.5; }
+  .pie-legend { display: flex; flex-direction: column; gap: 5px; font-size: 13px; color: #374151; }
+  .pie-legend .row { display: flex; align-items: center; gap: 7px; }
+  .pie-swatch { width: 10px; height: 10px; border-radius: 2px; flex: none; }
+  .pie-legend .cnt { color: #6b7280; }
+  .pie-legend .row.empty { color: #9ca3af; }
+  .pie-legend .row.empty .pie-swatch { opacity: 0.35; }
+  .pie-legend .row.empty .cnt { color: #9ca3af; }
   .report-card { border: 1px solid #dbeafe; border-radius: 8px; padding: 10px 12px; margin-top: 8px; background: #f8fafc; }
   .report-card h3 { margin: 0 0 8px; font-size: 14px; }
   .k { color: #6b7280; font-size: 12px; }
@@ -276,9 +282,11 @@ function renderRounds(card, rounds) {
 }
 
 let detailSessionId = null;
+let detailStage = null;
 
 function renderReportDetail(session, status) {
   detailSessionId = session.session_id;
+  detailStage = status.stage || null;
   const panel = $("session-detail");
   panel.textContent = "";
   const card = el("div");
@@ -516,6 +524,7 @@ function renderSessions(data) {
   panel.textContent = "";
   $("session-detail").textContent = "";
   detailSessionId = null;
+  detailStage = null;
   sessionCache.clear();
   const sessions = data.sessions || [];
   if (sessions.length === 0) {
@@ -562,7 +571,10 @@ function renderSessions(data) {
     (function pollUntilTerminal() {
       pollSession(session, cells).then((status) => {
         if (status && TERMINAL_STAGES.indexOf(status.stage) !== -1) {
-          if (detailSessionId === null || detailSessionId === session.session_id) {
+          // 详情面板只在"尚未打开"或"用户看到的阶段与实际阶段不一致"时自动重渲染；
+          // 无条件重渲染会冲掉用户已展开的反馈修正表单。
+          const viewing = detailSessionId === session.session_id;
+          if (detailSessionId === null || (viewing && detailStage !== status.stage)) {
             renderReportDetail(session, status);
           }
           return;
@@ -619,37 +631,99 @@ function card(num, cap) {
   return c;
 }
 
-function distRow(name, count, total) {
-  const row = el("div");
-  row.className = "dist-row";
-  const nm = el("span", name);
-  nm.className = "dist-name";
-  row.appendChild(nm);
-  const bar = el("div");
-  bar.className = "dist-bar";
-  const fill = el("div");
-  fill.className = "dist-fill";
-  fill.style.width = total > 0 ? Math.round((count / total) * 100) + "%" : "0%";
-  bar.appendChild(fill);
-  row.appendChild(bar);
-  const ct = el("span", String(count));
-  ct.className = "dist-count";
-  row.appendChild(ct);
-  return row;
-}
-
 function sectionTitle(panel, text) {
   const t = el("div", text);
   t.className = "section-title";
   panel.appendChild(t);
 }
 
-function barBlock(panel, title, entries) {
-  const total = entries.reduce((a, b) => a + b[1], 0);
-  if (total <= 0) return;
+const PIE_COLORS = ["#2563eb", "#15803d", "#d97706", "#b91c1c", "#7c3aed", "#64748b"];
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+function pieBlock(panel, title, entries) {
+  const total = entries.reduce((sum, entry) => sum + entry[1], 0);
   const wrap = el("div");
+  wrap.className = "pie-block";
   wrap.appendChild(el("div", title)).className = "k";
-  for (const entry of entries) wrap.appendChild(distRow(entry[0], entry[1], total));
+  const body = el("div");
+  body.className = "pie-body";
+  const size = 150;
+  const cx = size / 2;
+  const cy = size / 2;
+  const r = size / 2 - 7;
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", "0 0 " + size + " " + size);
+  svg.setAttribute("class", "pie");
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", title);
+  const legend = el("div");
+  legend.className = "pie-legend";
+  // 0 值分类不画扇区但保留图例标注，避免"看不到数据"被误读为缺失类别。
+  if (total <= 0) {
+    const placeholder = document.createElementNS(SVG_NS, "circle");
+    placeholder.setAttribute("cx", cx);
+    placeholder.setAttribute("cy", cy);
+    placeholder.setAttribute("r", r);
+    placeholder.setAttribute("fill", "#e5e7eb");
+    const tooltip = document.createElementNS(SVG_NS, "title");
+    tooltip.textContent = "暂无数据";
+    placeholder.appendChild(tooltip);
+    svg.appendChild(placeholder);
+  }
+  let angle = -Math.PI / 2;
+  entries.forEach((entry, index) => {
+    const name = entry[0];
+    const count = entry[1];
+    const frac = total > 0 ? count / total : 0;
+    // 色板按原始分类顺序取色：零值分类跳过后，存活扇区与图例颜色仍一一对应。
+    const color = PIE_COLORS[index % PIE_COLORS.length];
+    const tooltipText = name + "：" + count + "（" + Math.round(frac * 100) + "%）";
+    if (count > 0) {
+      if (frac >= 0.9999) {
+        const circle = document.createElementNS(SVG_NS, "circle");
+        circle.setAttribute("cx", cx);
+        circle.setAttribute("cy", cy);
+        circle.setAttribute("r", r);
+        circle.setAttribute("fill", color);
+        const tooltip = document.createElementNS(SVG_NS, "title");
+        tooltip.textContent = tooltipText;
+        circle.appendChild(tooltip);
+        svg.appendChild(circle);
+      } else {
+        const sweep = frac * Math.PI * 2;
+        const x1 = cx + r * Math.cos(angle);
+        const y1 = cy + r * Math.sin(angle);
+        angle += sweep;
+        const x2 = cx + r * Math.cos(angle);
+        const y2 = cy + r * Math.sin(angle);
+        const path = document.createElementNS(SVG_NS, "path");
+        path.setAttribute("d",
+          "M " + cx + " " + cy +
+          " L " + x1.toFixed(2) + " " + y1.toFixed(2) +
+          " A " + r + " " + r + " 0 " + (sweep > Math.PI ? 1 : 0) + " 1 " +
+          x2.toFixed(2) + " " + y2.toFixed(2) + " Z");
+        path.setAttribute("fill", color);
+        const tooltip = document.createElementNS(SVG_NS, "title");
+        tooltip.textContent = tooltipText;
+        path.appendChild(tooltip);
+        svg.appendChild(path);
+      }
+    }
+    const row = el("div");
+    row.className = count > 0 ? "row" : "row empty";
+    const swatch = el("span");
+    swatch.className = "pie-swatch";
+    swatch.style.background = color;
+    row.appendChild(swatch);
+    row.appendChild(el("span", name));
+    const cnt = el("span", count + "（" + Math.round(frac * 100) + "%）");
+    cnt.className = "cnt";
+    row.appendChild(cnt);
+    legend.appendChild(row);
+  });
+  body.appendChild(svg);
+  body.appendChild(legend);
+  wrap.appendChild(body);
   panel.appendChild(wrap);
 }
 
@@ -757,9 +831,9 @@ function renderDashboard(data, local) {
   overviewCards.appendChild(card(pct(ov.valid_rate), "有效诊断率"));
   panel.appendChild(overviewCards);
   const rd = ov.round_distribution || {};
-  barBlock(panel, "诊断次数分布", [["1 轮", rd["1"] || 0], ["2 轮", rd["2"] || 0], ["3 轮+", rd["3+"] || 0]]);
+  pieBlock(panel, "诊断次数分布", [["1 轮", rd["1"] || 0], ["2 轮", rd["2"] || 0], ["3 轮+", rd["3+"] || 0]]);
   const fb = ov.feedback_distribution || {};
-  barBlock(panel, "反馈状态分布", Object.keys(FEEDBACK_LABELS)
+  pieBlock(panel, "反馈状态分布", Object.keys(FEEDBACK_LABELS)
     .map((k) => [FEEDBACK_LABELS[k] + "（" + k + "）", fb[k] || 0]));
 
   sectionTitle(panel, "② 按产品汇总");
@@ -767,7 +841,7 @@ function renderDashboard(data, local) {
 
   sectionTitle(panel, "③ 根因大盘");
   const rc = data.root_cause_distribution || {};
-  barBlock(panel, "根因分布", Object.keys(ROOT_CAUSE_LABELS)
+  pieBlock(panel, "根因分布", Object.keys(ROOT_CAUSE_LABELS)
     .map((k) => [ROOT_CAUSE_LABELS[k] + "（" + k + "）", rc[k] || 0]));
 
   const know = data.knowledge || {};
@@ -789,7 +863,7 @@ function renderDashboard(data, local) {
   confCards.appendChild(card(pct(know.low_confidence_ratio), "低置信占比（<0.5）"));
   panel.appendChild(confCards);
   const hist = data.confidence_histogram || {};
-  barBlock(panel, "置信度直方图", HISTOGRAM_LABELS.map((k) => [k, hist[k] || 0]));
+  pieBlock(panel, "置信度直方图", HISTOGRAM_LABELS.map((k) => [k, hist[k] || 0]));
 
   sectionTitle(panel, "Mock 本地统计（投递/回调）");
   if (!local) {
