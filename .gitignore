@@ -39,3 +39,6 @@ dist/
 .ruff_cache/
 htmlcov/
 .runtime/
+
+# 本地调试脚本
+.tmp-probe/
