@@ -122,6 +122,7 @@ class SessionStatusResponse(_StrictModel):
     rounds: list[dict[str, Any]] = Field(default_factory=list)
     referenced_logs: list[Any] = Field(default_factory=list)
     process_steps: list[Any] = Field(default_factory=list)
+    env_topology: dict[str, Any] | None = None
     grant_feedback: bool = False
 
 

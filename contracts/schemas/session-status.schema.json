@@ -26,6 +26,19 @@
       "title": "Domain Id",
       "type": "string"
     },
+    "env_topology": {
+      "anyOf": [
+        {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Env Topology"
+    },
     "grant_feedback": {
       "default": false,
       "title": "Grant Feedback",

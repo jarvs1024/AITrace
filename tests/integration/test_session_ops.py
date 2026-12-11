@@ -316,6 +316,10 @@ def test_session_detail_returns_rounds_referenced_logs_process_steps(
     assert body["grant_feedback"] is True
     assert body["report"] is not None
     assert body["report"]["report_id"] == report_id
+    # 详情页置信度分项与权威设备信息（前端七维评分 / 探针核验依赖）
+    assert body["report"]["confidence_breakdown"] == []
+    assert body["env_topology"]["host_ip"] == "10.12.8.45"
+    assert body["env_topology"]["devices"][0]["sn"] == "SN-20240315-XXXX"
 
 
 def test_session_detail_grant_feedback_false_while_running(

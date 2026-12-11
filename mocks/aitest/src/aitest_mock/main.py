@@ -9,7 +9,7 @@ from typing import Annotated, Any
 
 import httpx
 import yaml
-from fastapi import FastAPI, Header, Query, Request, Response
+from fastapi import FastAPI, File, Form, Header, Query, Request, Response, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse
 
 app = FastAPI(title="aitest mock", version="0.1.0")
@@ -436,6 +436,39 @@ def rediagnose_proxy(
             },
         )
     )
+
+
+@app.post("/api/v1/aitest/aitrace/sessions/{session_id}/attachments")
+async def attachments_proxy(
+    session_id: str,
+    uploaded_by: Annotated[str, Form()],
+    file: Annotated[UploadFile, File()],
+    x_aitest_read_token: Annotated[str | None, Header()] = None,
+) -> JSONResponse:
+    """附件补充证据代理（spec §10.6）：随下一次重诊进入本轮证据链。"""
+    _auth(x_aitest_read_token)
+    base_url = os.getenv("AITRACE_BASE_URL", "http://127.0.0.1:8001")
+    token = os.getenv("AITRACE_SERVICE_TOKEN", "dev-service-token")
+    content = await file.read()
+    files = {
+        "file": (
+            file.filename or "attachment",
+            content,
+            file.content_type or "application/octet-stream",
+        )
+    }
+    try:
+        response = _get_client().post(
+            f"{base_url}/api/v1/aitrace/sessions/{session_id}/attachments",
+            data={"uploaded_by": uploaded_by},
+            files=files,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+    except httpx.HTTPError as exc:
+        raise MockApiError(
+            502, "AITRACE_UNREACHABLE", f"知因服务不可达：{exc}", retryable=True
+        ) from exc
+    return _json_passthrough(response)
 
 
 @app.get("/__mock/callbacks")

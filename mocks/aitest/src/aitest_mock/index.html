@@ -57,6 +57,8 @@
   .v { font-size: 13px; margin-bottom: 6px; white-space: pre-wrap; word-break: break-all; }
   .detail-trigger { padding: 2px 8px; font-size: 12px; background: #0ea5e9; }
   .detail-trigger:hover { background: #0284c7; }
+  .dur-total { font-weight: 600; color: #1f2937; }
+  .dur-sub { color: #6b7280; margin-left: 6px; }
   .section-title { font-size: 14px; font-weight: 600; margin: 14px 0 8px; color: #1f2937; border-left: 3px solid #2563eb; padding-left: 8px; }
   .feedback-zone { margin-top: 10px; border-top: 1px dashed #e2e5ea; padding-top: 10px; }
   .correction-form { background: #fef2f2; border: 1px solid #fecaca; border-radius: 6px; padding: 10px; margin-top: 8px; }
@@ -134,6 +136,15 @@ const QUEUE_LABELS = {
   WAITING: "等待引用",
 };
 const HISTOGRAM_LABELS = ["0.0-0.3", "0.3-0.5", "0.5-0.7", "0.7-0.9", "0.9-1.0"];
+// §3.2 页面展示文案：短标签用于徽标，完整文案作为悬停提示
+const STAGE_TEXT = {
+  QUEUED: ["排队等待", "排队等待分析中..."],
+  CLEANING: ["清洗切片中", "正在进行多源日志脱水、首错定位、三段切片与时间对齐..."],
+  AI_CLASSIFYING: ["AI 分析中", "Qoder 主引擎正在全局归类并定界..."],
+  DEEP_PROBING: ["深度取证中", "正在检索源码并实查 SSD/CXL 状态..."],
+  COMPLETED: ["已完成", "知因分析完成（点击查看根因报告）"],
+  FAILED: ["分析异常", "分析异常（支持一键重新触发）"],
+};
 
 function readToken() {
   return $("read-token").value.trim() || "mock-read-token";
@@ -152,7 +163,9 @@ function el(tag, text) {
 async function api(path, options) {
   const opts = options || {};
   const headers = Object.assign({ "X-Aitest-Read-Token": readToken() }, opts.headers || {});
-  if (opts.body) headers["Content-Type"] = "application/json";
+  if (opts.body && !(opts.body instanceof FormData)) {
+    headers["Content-Type"] = "application/json";
+  }
   const response = await fetch(path, {
     method: opts.method || "GET",
     headers: headers,
@@ -178,6 +191,7 @@ function renderCases(data) {
   const head = el("tr");
   head.appendChild(el("th", "case_id"));
   head.appendChild(el("th", "状态"));
+  head.appendChild(el("th", "操作"));
   const thead = el("thead");
   thead.appendChild(head);
   table.appendChild(thead);
@@ -190,10 +204,36 @@ function renderCases(data) {
     badge.className = "badge " + (item.status === "FAILED" ? "failed" : "passed");
     cell.appendChild(badge);
     row.appendChild(cell);
+    const opCell = el("td");
+    if (item.status === "FAILED") {
+      // §3.1 手动触发入口：AI 检视按钮，单 case 通过 aitest 后端触发模块中转
+      const btn = el("button", "AI 检视");
+      btn.className = "detail-trigger";
+      btn.type = "button";
+      btn.addEventListener("click", () => inspectCase(item.case_id));
+      opCell.appendChild(btn);
+    }
+    row.appendChild(opCell);
     tbody.appendChild(row);
   }
   table.appendChild(tbody);
   panel.appendChild(table);
+}
+
+async function inspectCase(caseId) {
+  const batchId = $("batch-id").value.trim() || "BATCH-20261120-0089";
+  try {
+    const data = await api("/api/v1/aitest/deliver", {
+      method: "POST",
+      body: JSON.stringify({ batch_id: batchId, failed_case_ids: [caseId] }),
+      label: "AI 检视",
+    });
+    const panel = $("deliver-result");
+    panel.textContent = "";
+    panel.appendChild(el("div", "AI 检视已触发：" + caseId + " → batch_task_id：" + (data.batch_task_id || "-")));
+    renderSessions(data);
+    refreshDashboard().catch(() => {});
+  } catch (e) { /* 错误已展示 */ }
 }
 
 async function loadCases() {
@@ -207,7 +247,9 @@ async function loadCases() {
 /* ---------------- 会话状态与解析结果详情 ---------------- */
 
 function stageBadge(stage) {
-  const badge = el("span", stage == null ? "-" : String(stage));
+  const info = stage == null ? null : STAGE_TEXT[stage];
+  const badge = el("span", info ? info[0] : (stage == null ? "-" : String(stage)));
+  if (info) badge.title = info[1];
   if (stage === "COMPLETED") badge.className = "badge done";
   else if (stage === "FAILED") badge.className = "badge failed";
   else badge.className = "badge running";
@@ -254,12 +296,24 @@ function renderCitation(card, citation) {
   card.appendChild(row);
 }
 
+function fmtDuration(ms) {
+  if (ms === null || ms === undefined || isNaN(ms)) return "-";
+  const n = Math.max(0, Math.round(ms));
+  if (n < 1000) return n + "ms";
+  const s = n / 1000;
+  if (s < 60) return (s < 10 ? s.toFixed(1) : String(Math.round(s))) + "秒";
+  const m = Math.floor(s / 60);
+  const rs = Math.round(s - m * 60);
+  if (m < 60) return m + "分" + (rs > 0 ? rs + "秒" : "");
+  return Math.floor(m / 60) + "时" + (m % 60) + "分";
+}
+
 function renderRounds(card, rounds) {
   if (!rounds || rounds.length === 0) return;
   card.appendChild(el("div", "历史轮次（重诊追加，全保留）")).className = "k";
   const table = el("table");
   const head = el("tr");
-  ["轮次", "阶段", "反馈状态", "置信度", "报告编号"].forEach((n) => head.appendChild(el("th", n)));
+  ["轮次", "阶段", "反馈状态", "耗时", "置信度", "报告编号"].forEach((n) => head.appendChild(el("th", n)));
   const thead = el("thead");
   thead.appendChild(head);
   table.appendChild(thead);
@@ -273,8 +327,147 @@ function renderRounds(card, rounds) {
     const rs = el("td");
     rs.appendChild(roundStatusBadge(r.round_status));
     row.appendChild(rs);
+    let durText = "-";
+    if (r.started_at) {
+      const done = r.stage === "COMPLETED" || r.stage === "FAILED";
+      durText = done && r.finished_at
+        ? fmtDuration(new Date(r.finished_at) - new Date(r.started_at))
+        : "进行中";
+    }
+    row.appendChild(el("td", durText));
     row.appendChild(el("td", r.confidence == null ? "-" : String(r.confidence)));
     row.appendChild(el("td", r.report_id || "-"));
+    tbody.appendChild(row);
+  }
+  table.appendChild(tbody);
+  card.appendChild(table);
+}
+
+function durationLine(status) {
+  const row = el("div");
+  row.appendChild(el("div", "本轮耗时")).className = "k";
+  const line = el("div");
+  line.className = "v";
+  const parts = [];
+  const cleanStep = (status.process_steps || []).find((s) => s && s.step === "CLEANING");
+  const aiStep = (status.process_steps || []).find((s) => s && s.step === "AI_EXEC");
+  if (cleanStep && cleanStep.duration_ms != null) {
+    parts.push("清洗 " + fmtDuration(cleanStep.duration_ms));
+  }
+  if (aiStep && aiStep.duration_ms != null) {
+    parts.push("AI 分析 " + fmtDuration(aiStep.duration_ms));
+  }
+  const roundInfo = (status.rounds || []).find((r) => r.round_no === status.round_no);
+  const terminal = TERMINAL_STAGES.indexOf(status.stage) !== -1;
+  let totalText = "-";
+  if (roundInfo && roundInfo.started_at && terminal && roundInfo.finished_at) {
+    totalText = "总耗时 " + fmtDuration(new Date(roundInfo.finished_at) - new Date(roundInfo.started_at));
+  } else if (roundInfo && roundInfo.started_at) {
+    // 清洗结束会先写 finished_at，分析进行中不能据此算出"总耗时"，按已用时间展示
+    totalText = "进行中（已用 " + fmtDuration(Date.now() - new Date(roundInfo.started_at)) + "）";
+  }
+  const total = el("span", totalText);
+  total.className = "dur-total";
+  line.appendChild(total);
+  if (parts.length > 0) {
+    const sub = el("span", "（" + parts.join(" · ") + "）");
+    sub.className = "dur-sub";
+    line.appendChild(sub);
+  }
+  row.appendChild(line);
+  return row;
+}
+
+function renderSteps(card, steps) {
+  if (!steps || steps.length === 0) return;
+  card.appendChild(el("div", "处理步骤（分阶段耗时）")).className = "k";
+  const table = el("table");
+  const head = el("tr");
+  ["阶段", "说明", "耗时", "时间窗"].forEach((n) => head.appendChild(el("th", n)));
+  const thead = el("thead");
+  thead.appendChild(head);
+  table.appendChild(thead);
+  const tbody = el("tbody");
+  for (const s of steps) {
+    const row = el("tr");
+    row.appendChild(el("td", (s.step || "-") + (s.title ? " · " + s.title : "")));
+    row.appendChild(el("td", s.summary || "-"));
+    const tdDur = el("td", fmtDuration(s.duration_ms));
+    tdDur.style.whiteSpace = "nowrap";
+    row.appendChild(tdDur);
+    const fmt = (v) => (v ? new Date(v).toLocaleString("zh-CN", { hour12: false }) : "-");
+    row.appendChild(el("td", fmt(s.start) + " ~ " + fmt(s.end)));
+    tbody.appendChild(row);
+  }
+  table.appendChild(tbody);
+  card.appendChild(table);
+}
+
+function renderDeviceInfo(card, status) {
+  const topo = status.env_topology || {};
+  const devices = Array.isArray(topo.devices) ? topo.devices : [];
+  if (devices.length === 0 && !topo.host_ip) return;
+  const breakdown = (status.report && status.report.confidence_breakdown) || [];
+  const consistency = breakdown.find((d) => d && d.dimension === "consistency_check");
+  card.appendChild(el("div", "权威设备信息（aitest 提供 · 日志仅作核对）")).className = "k";
+  if (consistency) {
+    let text = "探针一致性核验：未探针（中性 0.5）";
+    let cls = "badge running";
+    if (consistency.score >= 1) { text = "探针一致性核验：一致"; cls = "badge done"; }
+    else if (consistency.score < 0.5) { text = "探针一致性核验：冲突（需人工复核）"; cls = "badge failed"; }
+    const badge = el("span", text);
+    badge.className = cls;
+    badge.style.display = "inline-block";
+    badge.style.marginBottom = "6px";
+    card.appendChild(badge);
+  }
+  if (topo.host_ip) {
+    const host = el("div", "主机：" + topo.host_ip);
+    host.className = "v";
+    card.appendChild(host);
+  }
+  if (devices.length > 0) {
+    const table = el("table");
+    const head = el("tr");
+    ["设备节点", "PCIe BDF", "型号", "SN", "FW", "槽位"].forEach((n) => head.appendChild(el("th", n)));
+    const thead = el("thead");
+    thead.appendChild(head);
+    table.appendChild(thead);
+    const tbody = el("tbody");
+    for (const d of devices) {
+      const row = el("tr");
+      row.appendChild(el("td", d.device_node || d.device_id || "-"));
+      row.appendChild(el("td", d.pcie_bdf || "-"));
+      row.appendChild(el("td", d.model || "-"));
+      row.appendChild(el("td", d.sn || "-"));
+      row.appendChild(el("td", d.fw_version || "-"));
+      row.appendChild(el("td", d.slot == null ? "-" : String(d.slot)));
+      tbody.appendChild(row);
+    }
+    table.appendChild(tbody);
+    card.appendChild(table);
+  }
+}
+
+function renderBreakdown(card, breakdown) {
+  if (!Array.isArray(breakdown) || breakdown.length === 0) return;
+  card.appendChild(el("div", "置信度分项（七维规则评分）")).className = "k";
+  const table = el("table");
+  const head = el("tr");
+  ["维度", "得分", "权重"].forEach((n) => head.appendChild(el("th", n)));
+  const thead = el("thead");
+  thead.appendChild(head);
+  table.appendChild(thead);
+  const tbody = el("tbody");
+  for (const d of breakdown) {
+    const row = el("tr");
+    row.appendChild(el("td", d.label || d.dimension || "-"));
+    const scoreCell = el("td");
+    const badge = el("span", num2(d.score));
+    badge.className = "badge " + (d.score >= 0.8 ? "done" : d.score >= 0.5 ? "running" : "failed");
+    scoreCell.appendChild(badge);
+    row.appendChild(scoreCell);
+    row.appendChild(el("td", d.weight == null ? "-" : Math.round(d.weight * 100) + "%"));
     tbody.appendChild(row);
   }
   table.appendChild(tbody);
@@ -295,7 +488,9 @@ function renderReportDetail(session, status) {
   appendField(card, "用例 / 产品", (status.case_id || "-") + " / " + (status.product_id || "-"));
   appendField(card, "硬件 / 领域画像",
     (status.hardware_type || "-") + " / " + (status.domain_id || "-") + "（" + (status.profile_version || "-") + "）");
+  renderDeviceInfo(card, status);
   appendField(card, "当前轮次", "第 " + status.round_no + " 轮");
+  card.appendChild(durationLine(status));
   if (status.report) {
     const result = status.report.result || {};
     const rc = result.root_cause || {};
@@ -306,10 +501,11 @@ function renderReportDetail(session, status) {
     appendField(card, "根因详情", rc.detail || "-");
     appendField(card, "证据链", rc.evidence);
     appendField(card, "置信度", result.confidence);
+    renderBreakdown(card, status.report.confidence_breakdown);
     appendField(card, "修复建议", result.solution || "-");
     appendField(card, "缺口说明", result.gap_note || "-");
     appendField(card, "日志证据链", status.referenced_logs);
-    appendField(card, "处理步骤", status.process_steps);
+    renderSteps(card, status.process_steps);
   } else {
     card.appendChild(el("div", "（尚未生成报告；当前 stage=" + (status.stage || "-") + "）"));
   }
@@ -374,6 +570,24 @@ function renderFeedbackZone(card, session, status) {
   }
 
   if (terminal) {
+    // §10.6 补充证据：上传日志/截图，随下一次重诊进入本轮证据链
+    const attachToolbar = el("div");
+    attachToolbar.className = "toolbar";
+    const fileLabel = el("label", "补充附件（日志/截图，随下次重诊生效） ");
+    const fileInput = document.createElement("input");
+    fileInput.type = "file";
+    fileInput.id = "attach-file";
+    fileInput.accept = ".txt,.log,.csv,.json,image/png,image/jpeg";
+    fileLabel.appendChild(fileInput);
+    attachToolbar.appendChild(fileLabel);
+    const upBtn = el("button", "上传附件");
+    upBtn.className = "secondary";
+    upBtn.type = "button";
+    upBtn.addEventListener("click", () => uploadAttachment(session));
+    attachToolbar.appendChild(upBtn);
+    zone.appendChild(attachToolbar);
+    zone.appendChild(el("div", "")).id = "attach-result";
+
     const reToolbar = el("div");
     reToolbar.className = "toolbar";
     const hintInput = el("input");
@@ -390,6 +604,37 @@ function renderFeedbackZone(card, session, status) {
   }
 
   if (zone.childNodes.length > 0) card.appendChild(zone);
+}
+
+async function uploadAttachment(session) {
+  const input = $("attach-file");
+  const result = $("attach-result");
+  if (result) {
+    result.textContent = "";
+    result.className = "";
+  }
+  if (!input || !input.files || input.files.length === 0) {
+    if (result) {
+      result.textContent = "请先选择附件文件";
+      result.className = "warn-text";
+    }
+    return;
+  }
+  const reviewerInput = $("reviewer-input");
+  const form = new FormData();
+  form.append("uploaded_by", (reviewerInput && reviewerInput.value.trim()) || "zhangsan");
+  form.append("file", input.files[0]);
+  try {
+    const data = await api(
+      "/api/v1/aitest/aitrace/sessions/" + encodeURIComponent(session.session_id) + "/attachments",
+      { method: "POST", body: form, label: "上传附件" });
+    if (result) {
+      result.textContent = "附件已上传：" + data.path + "（" + data.size_bytes + " 字节，SHA-256 "
+        + String(data.sha256 || "").slice(0, 12) + "…），随下次重诊进入本轮证据";
+      result.className = "ok-text";
+    }
+    input.value = "";
+  } catch (e) { /* 错误已展示 */ }
 }
 
 function toggleCorrectionForm(zone, session, status) {
@@ -484,11 +729,11 @@ async function submitFeedback(session, status, action, correction, zone) {
   }
 }
 
-async function submitRediagnose(session, hintInput) {
+async function triggerRediagnose(session, hint) {
   const reviewerInput = $("reviewer-input");
   const body = {
     trigger_user_id: (reviewerInput && reviewerInput.value.trim()) || "zhangsan",
-    hint: hintInput.value.trim() || null,
+    hint: hint || null,
   };
   try {
     const data = await api(
@@ -503,6 +748,11 @@ async function submitRediagnose(session, hintInput) {
   }
 }
 
+async function submitRediagnose(session, hintInput) {
+  const hint = hintInput && hintInput.value ? hintInput.value.trim() : "";
+  return triggerRediagnose(session, hint || null);
+}
+
 const sessionCache = new Map();
 
 function pollSession(session, cells) {
@@ -515,6 +765,10 @@ function pollSession(session, cells) {
     cells.progress.textContent = status.progress == null ? "-" : String(status.progress);
     cells.reason.textContent = status.waiting_reason || "-";
     cells.message.textContent = status.message || "-";
+    if (cells.retry) {
+      // §3.2：FAILED 保留手动重试入口
+      cells.retry.style.display = status.stage === "FAILED" ? "" : "none";
+    }
     return status;
   }).catch((e) => { return null; });
 }
@@ -566,6 +820,14 @@ function renderSessions(data) {
       }
     });
     opCell.appendChild(btn);
+    const retryBtn = el("button", "重新触发");
+    retryBtn.className = "secondary";
+    retryBtn.type = "button";
+    retryBtn.style.marginLeft = "6px";
+    retryBtn.style.display = "none";
+    retryBtn.addEventListener("click", () => triggerRediagnose(session));
+    opCell.appendChild(retryBtn);
+    cells.retry = retryBtn;
     row.appendChild(opCell);
     tbody.appendChild(row);
     (function pollUntilTerminal() {
@@ -768,6 +1030,7 @@ function renderByProduct(panel, rows) {
     });
     head.appendChild(th);
   }
+  head.appendChild(el("th", "操作"));
   const thead = el("thead");
   thead.appendChild(head);
   table.appendChild(thead);
@@ -778,6 +1041,18 @@ function renderByProduct(panel, rows) {
       const value = p[col[0]];
       row.appendChild(el("td", col[0] === "valid_rate" ? pct(value) : String(value == null ? "-" : value)));
     }
+    const opCell = el("td");
+    const btn = el("button", "查看该产品");
+    btn.className = "detail-trigger";
+    btn.type = "button";
+    btn.addEventListener("click", () => {
+      // §6.3② 产品维度下钻：看板按产品过滤后同源重算
+      $("product-filter").value = p.product_id;
+      refreshDashboard().catch(() => {});
+      $("stats-panel").scrollIntoView({ block: "start" });
+    });
+    opCell.appendChild(btn);
+    row.appendChild(opCell);
     tbody.appendChild(row);
   }
   table.appendChild(tbody);

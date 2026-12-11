@@ -81,11 +81,19 @@ def _load_session_status(
         progress=view.progress,
         waiting_reason=view.waiting_reason,
         message=view.message,
-        report=None if report is None else {"report_id": report.report_id, "result": report.result},
+        report=None
+        if report is None
+        else {
+            "report_id": report.report_id,
+            "result": report.result,
+            # 详情页置信度分项（七维规则评分）与设备核验需要完整报告字段
+            "confidence_breakdown": report.confidence_breakdown,
+        },
         citation=None if report is None else report.citation,
         rounds=rounds,
         referenced_logs=report.referenced_logs if report is not None else [],
         process_steps=report.process_steps if report is not None else [],
+        env_topology=record.env_topology or None,
         grant_feedback=grant_feedback,
     )
 

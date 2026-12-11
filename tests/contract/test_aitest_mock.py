@@ -643,3 +643,39 @@ def test_notify_config_and_webhook_capture(monkeypatch: Any) -> None:
     assert post.status_code == 200
     assert cards.json()["items"][-1]["text"]["content"] == "聚合卡片"
     assert cleared.json()["items"] == []
+
+
+def test_attachments_proxy_forwards_multipart(monkeypatch: Any) -> None:
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["auth"] = request.headers.get("authorization")
+        captured["content_type"] = request.headers.get("content-type", "")
+        captured["body"] = request.content
+        return httpx.Response(
+            200,
+            json={
+                "attachment_id": "A-test",
+                "path": "rawlogs/B1/uploads/A-test_x.txt",
+                "size_bytes": 3,
+                "sha256": "abc123",
+            },
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler), trust_env=False)
+    monkeypatch.setattr(mock_main, "_get_client", lambda: client)
+    with TestClient(app) as test_client:
+        response = test_client.post(
+            "/api/v1/aitest/aitrace/sessions/S-1/attachments",
+            data={"uploaded_by": "lisi"},
+            files={"file": ("x.txt", b"abc", "text/plain")},
+            headers=READ,
+        )
+    assert response.status_code == 200
+    assert response.json()["attachment_id"] == "A-test"
+    assert "/api/v1/aitrace/sessions/S-1/attachments" in captured["url"]
+    assert captured["auth"] == "Bearer dev-service-token"
+    assert "multipart/form-data" in captured["content_type"]
+    assert b'name="uploaded_by"' in captured["body"]
+    assert b"lisi" in captured["body"]

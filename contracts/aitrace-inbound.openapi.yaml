@@ -885,6 +885,12 @@ components:
           items: {}
           type: array
           title: Process Steps
+        env_topology:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - type: 'null'
+          title: Env Topology
         grant_feedback:
           type: boolean
           title: Grant Feedback
