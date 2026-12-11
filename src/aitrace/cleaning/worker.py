@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import logging
 from datetime import datetime
 from pathlib import Path
 
@@ -18,6 +20,8 @@ from aitrace.notify.enqueue import enqueue_case_notify
 from aitrace.persistence.models import Report, Round, SessionModel, TaskQueue
 from aitrace.persistence.repositories.queue import QueueRepository
 
+logger = logging.getLogger(__name__)
+
 
 class CleaningWorker:
     def __init__(
@@ -33,6 +37,26 @@ class CleaningWorker:
         self._rules = rules
         self._log_client = log_client
 
+    def claim(
+        self,
+        session: Session,
+        *,
+        clock: SystemClock,
+        owner: str,
+    ) -> TaskQueue | None:
+        """领清洗任务并发布 CLEANING 状态：调用方应在 process 之前提交事务，
+        让监控台/状态接口在长耗时处理前看到"清洗中"。"""
+        task = self._queue.claim_clean(owner, clock.now())
+        if task is None:
+            return None
+        round_row = session.execute(
+            select(Round).where(Round.round_id == task.round_id)
+        ).scalar_one()
+        if round_row.stage == Stage.QUEUED.value:
+            round_row.stage = Stage.CLEANING.value
+        session.flush()
+        return task
+
     def run_once(
         self,
         session: Session,
@@ -42,14 +66,47 @@ class CleaningWorker:
         data_dir: Path,
         owner: str,
     ) -> int:
-        task = self._queue.claim_clean(owner, clock.now())
+        task = self.claim(session, clock=clock, owner=owner)
         if task is None:
             return 0
-        try:
-            self.process_one(session, task, clock=clock, ids=ids, data_dir=data_dir)
-        finally:
-            session.flush()
+        self.process(session, task, clock=clock, ids=ids, data_dir=data_dir)
         return 1
+
+    def process(
+        self,
+        session: Session,
+        task: TaskQueue,
+        *,
+        clock: SystemClock,
+        ids: UuidIdGenerator,
+        data_dir: Path,
+    ) -> str:
+        try:
+            return self.process_one(session, task, clock=clock, ids=ids, data_dir=data_dir)
+        except Exception as exc:
+            # 认领已提交，意外异常必须在这里收敛为可重试/失败状态，
+            # 否则任务会滞留在 CLEANING 直到租约回收。
+            logger.exception("清洗任务异常 task_id=%s", task.task_id)
+            state = self._queue.retry(
+                task.task_id,
+                task.lease_owner or "",
+                task.lease_generation,
+                clock.now(),
+                error={
+                    "code": "CLEAN_INTERNAL",
+                    "message": (str(exc) or type(exc).__name__)[:300],
+                },
+            )
+            if state == QueueState.FAILED:
+                round_row = session.execute(
+                    select(Round).where(Round.round_id == task.round_id)
+                ).scalar_one_or_none()
+                if round_row is not None:
+                    round_row.stage = Stage.FAILED.value
+                    round_row.round_status = "FAILED"
+                    round_row.finished_at = clock.now()
+            session.flush()
+            return "error"
 
     def _pull_missing_logs(self, task: TaskQueue, raw_root: Path) -> None:
         """本地 L2 缺失的声明日志经 aitest 日志接口补拉；单源失败只标注缺口不阻塞清洗。"""
@@ -121,17 +178,20 @@ class CleaningWorker:
             registry=self._registry,
         )
         duration_ms = int((clock.now() - started).total_seconds() * 1000)
+        # 完成时间取流水线结束后的真实时刻：tick 的 now 是派发快照，
+        # 补拉日志/切片耗时较长时会让 finished_at 早于实际完成。
+        finished = clock.now()
         step = {
             "step": "CLEANING",
             "title": "多源日志脱水与切片",
             "start": started.isoformat(),
-            "end": clock.now().isoformat(),
+            "end": finished.isoformat(),
             "duration_ms": duration_ms,
             "summary": outcome.summary.get("status", ""),
             "status": "SUCCESS" if outcome.status != "failed" else "FAILED",
         }
         if outcome.status == "failed":
-            return self._fail(session, task, round_row, outcome, now)
+            return self._fail(session, task, round_row, outcome, finished)
         session_row.stable_fingerprint = outcome.stable_fp
         round_row.exact_fingerprint = outcome.exact_fp
         writer = ArtifactWriter(data_dir)
@@ -143,6 +203,19 @@ class CleaningWorker:
             metrics=outcome.metrics,
             now=now,
         )
+        # 清洗步骤随 L1 产物落盘：AI 路径的报告由 AI worker 生成，
+        # 需要这里提供的分阶段耗时才能合并成完整步骤链。
+        step_path = (
+            data_dir
+            / "evidence"
+            / task.session_id
+            / f"round_{round_row.round_no}"
+            / "cleaning_step.json"
+        )
+        try:
+            step_path.write_text(json.dumps(step, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            logger.warning("清洗步骤落盘失败（不影响主链）：%s", step_path)
         if outcome.status == "rule_hit":
             report = Report(
                 report_id=ids.new("RP"),
@@ -172,20 +245,20 @@ class CleaningWorker:
                 process_steps=[step],
                 citation={"citing_status": "NONE"},
                 gap_note=None,
-                created_at=now,
+                created_at=finished,
             )
             session.add(report)
             session.flush()
             round_row.report_id = report.report_id
             round_row.stage = Stage.COMPLETED.value
             round_row.round_status = "AWAITING_FEEDBACK"
-            round_row.finished_at = now
+            round_row.finished_at = finished
             self._queue.finish(
                 task.task_id,
                 task.lease_owner or "",
                 task.lease_generation,
                 QueueState.DONE,
-                now,
+                finished,
             )
             enqueue_result(
                 session,
@@ -205,7 +278,7 @@ class CleaningWorker:
                     "gap_note": None,
                 },
                 citation={"citing_status": "NONE"},
-                now=now,
+                now=finished,
             )
             enqueue_case_notify(
                 session,
@@ -217,16 +290,16 @@ class CleaningWorker:
                 category=(outcome.rule_hit.category if outcome.rule_hit else "TEST_ENV_ERROR"),
                 detail=outcome.rule_hit.detail if outcome.rule_hit else "",
                 confidence=None,
-                now=now,
+                now=finished,
             )
             return "rule_hit"
-        round_row.finished_at = now
+        round_row.finished_at = finished
         self._queue.finish(
             task.task_id,
             task.lease_owner or "",
             task.lease_generation,
             QueueState.READY,
-            now,
+            finished,
         )
         return "ready"
 

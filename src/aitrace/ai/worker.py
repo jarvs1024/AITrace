@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import shutil
 from collections.abc import Iterator
 from datetime import datetime
@@ -104,6 +105,7 @@ class AIWorker:
         base_dir: Path,
         query_timeout: float,
         ids: Any,
+        clock: Any | None = None,
         metrics: MetricsRegistry | None = None,
         audit: AuditService | None = None,
     ) -> None:
@@ -114,14 +116,45 @@ class AIWorker:
         self._base_dir = base_dir
         self._query_timeout = query_timeout
         self._ids = ids
+        # 真实耗时口径：tick 传入的 now 是派发时刻快照，AI 分析可能持续数分钟，
+        # 步骤起止/轮次完成时间必须用执行时的真实时钟，否则 duration 恒为 0。
+        self._clock = clock
         self._metrics = metrics
         self._audit = audit
 
-    def run_once(self, session: Session, now: datetime, owner: str) -> int:
+    def _now(self, fallback: datetime) -> datetime:
+        return self._clock.now() if self._clock is not None else fallback
+
+    def claim(self, session: Session, now: datetime, owner: str) -> TaskQueue | None:
+        """领 AI 任务并发布分析中状态：调用方应在 process 之前提交事务，
+        让监控台/状态接口在长耗时分析前看到 AI_RUNNING 与轮次 AI_CLASSIFYING。"""
         queue = QueueRepository(session, metrics=self._metrics)
         task = queue.claim_ai(owner, now)
         if task is None:
+            return None
+        self._progress(
+            session,
+            queue,
+            self._ids,
+            task,
+            Stage.AI_CLASSIFYING,
+            15,
+            None,
+            "Qoder 主引擎正在全局归类并定界（故障模式识别）",
+            now,
+        )
+        session.flush()
+        return task
+
+    def run_once(self, session: Session, now: datetime, owner: str) -> int:
+        task = self.claim(session, now, owner)
+        if task is None:
             return 0
+        self.process(session, task, now, owner)
+        return 1
+
+    def process(self, session: Session, task: TaskQueue, now: datetime, owner: str) -> None:
+        queue = QueueRepository(session, metrics=self._metrics)
         # 单次编排共享一个 id 生成器：同一 run_once 内可入队多条回调
         # （PROGRESS/RESULT/QUEUE_STATE），各自新建会重号撞 task_queue 主键
         # （T-1 重复）。运行时由应用装配注入真实 UuidIdGenerator。
@@ -130,11 +163,12 @@ class AIWorker:
         try:
             self._execute(session, queue, task, now, runtime_dir, ids)
         except _PauseAndRetry as exc:
+            failed_at = self._now(now)
             queue.retry(
                 task.task_id,
                 task.lease_owner or "",
                 task.lease_generation,
-                now,
+                failed_at,
                 error={"code": exc.exc.code, "message": exc.exc.message},
             )
             pause_queue(
@@ -142,7 +176,7 @@ class AIWorker:
                 queue,
                 ids,
                 queue_key=task.queue_key,
-                now=now,
+                now=failed_at,
                 code=exc.exc.code,
                 message=exc.exc.message,
                 settings=self._settings,
@@ -152,29 +186,31 @@ class AIWorker:
                 task.task_id,
                 task.lease_owner or "",
                 task.lease_generation,
-                now,
+                self._now(now),
                 error={"code": exc.code, "message": exc.message},
             )
         except _Terminal as exc:
+            failed_at = self._now(now)
             queue.finish(
                 task.task_id,
                 task.lease_owner or "",
                 task.lease_generation,
                 QueueState.FAILED,
-                now,
+                failed_at,
                 error={"code": exc.code, "message": exc.message},
             )
-            _mark_round_failed(session, task, now)
+            _mark_round_failed(session, task, failed_at)
         except Exception as exc:
+            failed_at = self._now(now)
             queue.finish(
                 task.task_id,
                 task.lease_owner or "",
                 task.lease_generation,
                 QueueState.FAILED,
-                now,
+                failed_at,
                 error={"code": "INTERNAL", "message": (str(exc) or type(exc).__name__)[:300]},
             )
-            _mark_round_failed(session, task, now)
+            _mark_round_failed(session, task, failed_at)
         finally:
             shutil.rmtree(runtime_dir, ignore_errors=True)
             session.flush()
@@ -199,17 +235,6 @@ class AIWorker:
             raise _Terminal("SESSION_MISSING", f"会话不存在：{task.session_id}")
         batch = session.get(Batch, task.batch_id)
         profile = self._load_profile(session, session_row.domain_id)
-        self._progress(
-            session,
-            queue,
-            ids,
-            task,
-            Stage.AI_CLASSIFYING,
-            15,
-            None,
-            "Qoder 主引擎正在全局归类并定界（故障模式识别）",
-            now,
-        )
         ctx_session = session_row
         if task.task_type == TaskType.BATCH_COMMON:
             # 批次级分析没有自己的清洗回合：引用批内最早完成清洗的用例 L1 作为上下文
@@ -232,6 +257,7 @@ class AIWorker:
         ctx = self._build_ctx(task, ctx_session, batch, artifacts, profile, hit)
         prompt = build_master_prompt(ctx)
         source_agent, probe_agent = build_subagent_configs(profile)
+        exec_started = self._now(now)
         events = self._stream(
             task,
             grant,
@@ -263,6 +289,7 @@ class AIWorker:
                     )
             elif event.kind == "result":
                 text_parts.append(event.text)
+        exec_finished = self._now(now)
         if probe_marker is not None:
             ai_stats = AiStats(
                 tool_calls=ai_stats.tool_calls,
@@ -298,11 +325,27 @@ class AIWorker:
             hard_caps=caps,
             low_threshold=self._settings.low_confidence_threshold,
         )
-        self._persist(session, queue, task, session_row, conclusion, scored, artifacts, now, hit)
-        queue.finish(
-            task.task_id, task.lease_owner or "", task.lease_generation, QueueState.DONE, now
+        self._persist(
+            session,
+            queue,
+            task,
+            session_row,
+            conclusion,
+            scored,
+            artifacts,
+            exec_finished,
+            hit,
+            step_started=exec_started,
+            step_finished=exec_finished,
         )
-        self._result_callback(session, queue, ids, task, conclusion, scored, now)
+        queue.finish(
+            task.task_id,
+            task.lease_owner or "",
+            task.lease_generation,
+            QueueState.DONE,
+            exec_finished,
+        )
+        self._result_callback(session, queue, ids, task, conclusion, scored, exec_finished)
 
     def _fetch_token(self, task: TaskQueue) -> TokenGrant:
         client = TokenFetchClient(
@@ -511,10 +554,34 @@ class AIWorker:
         artifacts: L1Artifacts,
         now: datetime,
         hit: MemoryHit | None,
+        *,
+        step_started: datetime,
+        step_finished: datetime,
     ) -> None:
         round_row = session.execute(
             select(Round).where(Round.round_id == task.round_id)
         ).scalar_one()
+        process_steps: list[dict[str, Any]] = []
+        # 合并清洗阶段耗时（侧车文件由 CleaningWorker 落盘），形成完整步骤链
+        cleaning_step_file = artifacts.round_dir / "cleaning_step.json"
+        if cleaning_step_file.is_file():
+            try:
+                cleaning_step = json.loads(cleaning_step_file.read_text(encoding="utf-8"))
+                if isinstance(cleaning_step, dict):
+                    process_steps.append(cleaning_step)
+            except (OSError, ValueError):
+                pass
+        process_steps.append(
+            {
+                "step": "AI_EXEC",
+                "title": "Qoder 主引擎分析",
+                "start": step_started.isoformat(),
+                "end": step_finished.isoformat(),
+                "duration_ms": int((step_finished - step_started).total_seconds() * 1000),
+                "summary": f"结论分类 {conclusion.category}，置信度 {scored.score}",
+                "status": "SUCCESS",
+            }
+        )
         result: dict[str, Any] = {
             "root_cause": {
                 "category": conclusion.category,
@@ -545,17 +612,7 @@ class AIWorker:
             confidence_breakdown=list(scored.breakdown),
             evidence=list(conclusion.evidence),
             referenced_logs=artifacts.referenced_logs,
-            process_steps=[
-                {
-                    "step": "AI_EXEC",
-                    "title": "Qoder 主引擎分析",
-                    "start": now.isoformat(),
-                    "end": now.isoformat(),
-                    "duration_ms": 0,
-                    "summary": f"结论分类 {conclusion.category}，置信度 {scored.score}",
-                    "status": "SUCCESS",
-                }
-            ],
+            process_steps=process_steps,
             citation={"citing_status": "NONE"},
             gap_note=scored.gap_note,
             created_at=now,

@@ -166,7 +166,11 @@ def create_app(
         app.state.cleaning_registry = CleaningRegistry()
         app.state.log_client = build_log_client(settings)
         app.state.ai_worker = build_ai_worker(
-            settings, ids=app.state.ids, metrics=app.state.metrics, audit=app.state.audit
+            settings,
+            ids=app.state.ids,
+            clock=app.state.clock,
+            metrics=app.state.metrics,
+            audit=app.state.audit,
         )
         app.state.callback_worker = build_callback_worker(settings, metrics=app.state.metrics)
         app.state.notify_worker = build_notify_worker(

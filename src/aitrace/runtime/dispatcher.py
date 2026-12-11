@@ -21,6 +21,7 @@ from aitrace.notify.worker import NotifyWorker, build_notify_config_fetcher, bui
 from aitrace.observability.metrics import MetricsRegistry
 from aitrace.persistence.repositories.queue import QueueRepository
 from aitrace.scheduling.batch_close import close_batch_if_done
+from aitrace.scheduling.lease_reaper import reap_expired_leases
 from aitrace.scheduling.pause import abandon_stalled, recover_paused
 from aitrace.scheduling.release import sweep_waiting
 from aitrace.scheduling.router import route_ready_cleans
@@ -47,6 +48,7 @@ def build_ai_worker(
     settings: Settings,
     *,
     ids: Any,
+    clock: Any | None = None,
     token_transport: httpx.BaseTransport | None = None,
     metrics: MetricsRegistry | None = None,
     audit: AuditService | None = None,
@@ -68,6 +70,7 @@ def build_ai_worker(
         base_dir=settings.storage.data_dir,
         query_timeout=float(settings.ai.query_timeout_seconds),
         ids=ids,
+        clock=clock,
         metrics=metrics,
         audit=audit,
     )
@@ -100,28 +103,49 @@ def build_notify_worker(
 
 
 def run_tick(session: Session, state: Any, owner: str) -> None:
-    """一次调度 tick：清洗 → 路由 → AI → 释放 → 放弃/恢复 → 回调 → 关账。
+    """一次调度 tick：回收 → 清洗 → 路由 → AI → 释放 → 放弃/恢复 → 回调 → 关账。
+
+    分阶段提交：长耗时阶段（日志补拉/切片、AI 分析）之前先提交认领后的状态，
+    监控台与状态接口才能看到 排队 → 清洗中 → AI 分析中 → 完成 的真实迁移；
+    崩溃遗留的 CLEANING/AI_RUNNING 由租约回收器兜底。
 
     放弃在恢复之前执行：暂停过期已超过上限的队列（调度循环长时间停摆后重启的场景）
     按 TOKEN_REQUIRED 放弃任务；其余到期队列走正常恢复。
     """
     settings: Settings = state.settings
-    now = state.clock.now()
     ids = state.ids
     queue = QueueRepository(session, metrics=getattr(state, "metrics", None))
 
-    CleaningWorker(
+    reap_expired_leases(session, queue, state.clock.now())
+    session.commit()
+
+    cleaner = CleaningWorker(
         queue,
         state.cleaning_registry,
         state.cutoff_rules,
         log_client=getattr(state, "log_client", None),
-    ).run_once(session, clock=state.clock, ids=ids, data_dir=settings.storage.data_dir, owner=owner)
-
-    route_ready_cleans(session, queue, ids, now, settings.ai)
+    )
+    clean_task = cleaner.claim(session, clock=state.clock, owner=owner)
+    if clean_task is not None:
+        session.commit()  # 发布"清洗中"
+        cleaner.process(
+            session,
+            clean_task,
+            clock=state.clock,
+            ids=ids,
+            data_dir=settings.storage.data_dir,
+        )
+    route_ready_cleans(session, queue, ids, state.clock.now(), settings.ai)
+    session.commit()  # 发布清洗结果与路由（AI 排队 / 规则直判终态）
 
     if settings.aitest.read_token is not None:
-        state.ai_worker.run_once(session, now, owner)
+        ai_task = state.ai_worker.claim(session, state.clock.now(), owner)
+        if ai_task is not None:
+            session.commit()  # 发布"AI 分析中"（AI_RUNNING + 轮次 AI_CLASSIFYING）
+            state.ai_worker.process(session, ai_task, state.clock.now(), owner)
+            session.commit()  # 发布结论、报告与回调入队
 
+    now = state.clock.now()
     sweep_waiting(session, queue, ids, now, settings.ai)
     abandon_stalled(session, queue, ids, now, cap_seconds=settings.ai.pause_abandon_seconds)
     recover_paused(session, queue, ids, now)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -225,3 +226,49 @@ def test_build_ai_worker_fake_requires_scenario_file(test_settings: Settings) ->
     )
     with pytest.raises(SettingsError, match="fake_scenario_file"):
         build_ai_worker(settings, ids=UuidIdGenerator())
+
+
+class _AdvancingClock:
+    """每读一次前进 7 秒：模拟真实分析耗时，验证 AI_EXEC 步骤记录真实duration。"""
+
+    def __init__(self) -> None:
+        self._now = SystemClock().now()
+
+    def now(self):
+        self._now = self._now + timedelta(seconds=7)
+        return self._now
+
+
+def test_ai_exec_step_records_real_duration(
+    db_session, tmp_path: Path, test_settings: Settings
+) -> None:
+    for name in ("test", "uart", "dmesg", "scheduler"):
+        (tmp_path / f"{name}.txt").write_text(
+            {
+                "test": "2026-11-20T10:53:43.500Z ERROR AssertionError: gpf err_code=0x10B\n",
+                "uart": "Build ID: X\n",
+                "dmesg": "",
+                "scheduler": "2026-11-20T10:00:00Z STATE EXIT\n",
+            }[name],
+            encoding="utf-8",
+        )
+    session_id = _deliver(db_session, tmp_path)
+    state = _state(db_session, tmp_path, test_settings)
+    state.ai_worker = build_ai_worker(
+        state.settings,
+        ids=UuidIdGenerator(),
+        clock=_AdvancingClock(),
+        token_transport=_mock_transport(),
+    )
+    for _ in range(8):
+        run_tick(db_session, state, "w1")
+        db_session.commit()
+    round_row = db_session.execute(select(Round).where(Round.session_id == session_id)).scalar_one()
+    assert round_row.stage == Stage.COMPLETED.value
+    report = db_session.get(Report, round_row.report_id)
+    steps = {s["step"]: s for s in report.process_steps}
+    assert "CLEANING" in steps, "AI 报告应合并清洗阶段步骤"
+    step = steps["AI_EXEC"]
+    assert step["duration_ms"] > 0
+    assert step["start"] != step["end"]
+    assert round_row.finished_at > round_row.started_at
