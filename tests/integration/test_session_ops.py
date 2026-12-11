@@ -25,12 +25,21 @@ def _isolate(db_engine: Engine) -> None:
         )
 
 
-def _storage_settings(tmp_path, *, max_attachment_bytes: int = 50 * 1024 * 1024) -> Settings:
+def _storage_settings(
+    tmp_path,
+    *,
+    max_attachment_bytes: int = 50 * 1024 * 1024,
+    max_attachments_per_session: int = 30,
+) -> Settings:
     return Settings(
         service_token=SecretStr("test-service-token"),
         database=DatabaseSettings(dsn=TEST_DATABASE_URL or _DEFAULT_DSN),
         runtime=RuntimeSettings(enabled=False),
-        storage=StorageSettings(data_dir=tmp_path, max_attachment_bytes=max_attachment_bytes),
+        storage=StorageSettings(
+            data_dir=tmp_path,
+            max_attachment_bytes=max_attachment_bytes,
+            max_attachments_per_session=max_attachments_per_session,
+        ),
     )
 
 
@@ -261,7 +270,110 @@ def test_rediagnose_payload_carries_attach_paths(
                 ),
                 {"sid": session_id},
             ).scalar_one()
-    assert attach_paths == [upload.json()["path"]]
+    assert attach_paths == [str((tmp_path / upload.json()["path"]).resolve())]
+
+
+def test_rediagnose_inherits_all_history_attachments(
+    test_settings: Settings, db_engine: Engine, tmp_path
+) -> None:
+    _isolate(db_engine)
+    settings = _storage_settings(tmp_path)
+    with TestClient(create_app(settings)) as client:
+        session_id = _deliver(client)
+
+        def _upload(name: str, content: bytes) -> str:
+            response = client.post(
+                f"/api/v1/aitrace/sessions/{session_id}/attachments",
+                files={"file": (name, content, "text/plain")},
+                data={"uploaded_by": "zhangsan"},
+                headers=HEADERS,
+            )
+            assert response.status_code == 200
+            return str((tmp_path / response.json()["path"]).resolve())
+
+        first = _upload("first.log", b"first evidence")
+        _finish_latest_round(db_engine, session_id)
+        assert (
+            client.post(
+                f"/api/v1/aitrace/sessions/{session_id}/rediagnose",
+                json={"trigger_user_id": "zhangsan", "hint": "第一轮补充"},
+                headers=HEADERS,
+            ).status_code
+            == 200
+        )
+        _finish_latest_round(db_engine, session_id)
+        second = _upload("second.log", b"second evidence")
+        assert (
+            client.post(
+                f"/api/v1/aitrace/sessions/{session_id}/rediagnose",
+                json={"trigger_user_id": "zhangsan", "hint": "第三轮再补充"},
+                headers=HEADERS,
+            ).status_code
+            == 200
+        )
+        with db_engine.connect() as conn:
+            payload = conn.execute(
+                text(
+                    "SELECT payload->'attach_paths' FROM task_queue "
+                    "WHERE session_id=:sid AND round_no=3 AND task_type='case_clean'"
+                ),
+                {"sid": session_id},
+            ).scalar_one()
+    assert payload == [first, second]  # 历史附件不被新一轮覆盖丢失
+
+
+def test_attachment_upload_is_deduplicated_by_sha256(
+    test_settings: Settings, db_engine: Engine, tmp_path
+) -> None:
+    _isolate(db_engine)
+    settings = _storage_settings(tmp_path)
+    content = b"identical attachment body\n"
+    with TestClient(create_app(settings)) as client:
+        session_id = _deliver(client)
+        first = client.post(
+            f"/api/v1/aitrace/sessions/{session_id}/attachments",
+            files={"file": ("a.log", content, "text/plain")},
+            data={"uploaded_by": "zhangsan"},
+            headers=HEADERS,
+        )
+        second = client.post(
+            f"/api/v1/aitrace/sessions/{session_id}/attachments",
+            files={"file": ("b.log", content, "text/plain")},
+            data={"uploaded_by": "zhangsan"},
+            headers=HEADERS,
+        )
+    assert first.status_code == 200 and second.status_code == 200
+    assert second.json()["attachment_id"] == first.json()["attachment_id"]
+    with db_engine.connect() as conn:
+        count = conn.execute(
+            text("SELECT count(*) FROM attachment WHERE session_id=:sid"),
+            {"sid": session_id},
+        ).scalar_one()
+    assert count == 1
+
+
+def test_attachment_session_count_limit(
+    test_settings: Settings, db_engine: Engine, tmp_path
+) -> None:
+    _isolate(db_engine)
+    settings = _storage_settings(tmp_path, max_attachments_per_session=1)
+    with TestClient(create_app(settings)) as client:
+        session_id = _deliver(client)
+        first = client.post(
+            f"/api/v1/aitrace/sessions/{session_id}/attachments",
+            files={"file": ("a.log", b"one", "text/plain")},
+            data={"uploaded_by": "zhangsan"},
+            headers=HEADERS,
+        )
+        second = client.post(
+            f"/api/v1/aitrace/sessions/{session_id}/attachments",
+            files={"file": ("b.log", b"two", "text/plain")},
+            data={"uploaded_by": "zhangsan"},
+            headers=HEADERS,
+        )
+    assert first.status_code == 200
+    assert second.status_code == 422
+    assert second.json()["code"] == "ATTACHMENT_LIMIT_EXCEEDED"
 
 
 def test_session_detail_returns_rounds_referenced_logs_process_steps(

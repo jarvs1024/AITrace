@@ -1,4 +1,5 @@
 # tests/unit/test_prompts.py
+import hashlib
 import json
 
 import pytest
@@ -56,9 +57,7 @@ def test_master_prompt_includes_slice_manifest_with_hashes() -> None:
     digest = "a" * 64
     prompt = build_master_prompt(
         _ctx(
-            referenced_logs=(
-                {"name": "error_window.txt", "hash": digest, "size_bytes": 1234},
-            ),
+            referenced_logs=({"name": "error_window.txt", "hash": digest, "size_bytes": 1234},),
         )
     )
     assert "error_window.txt" in prompt
@@ -150,3 +149,72 @@ def test_rediagnose_hint_stays_inside_user_hint_block() -> None:
     hint_pos = prompt.index("怀疑是固件时序问题")
     assert start < hint_pos < end
     assert "排查方向" in prompt
+
+
+def test_load_l1_artifacts_includes_upload_slices(tmp_path) -> None:
+    data_dir = tmp_path / "data"
+    round_dir = data_dir / "evidence" / "s9" / "round_2"
+    (round_dir / "attachments").mkdir(parents=True)
+    (round_dir / "summary.json").write_text(json.dumps({"status": "ready"}), encoding="utf-8")
+    slice_file = round_dir / "attachments" / "01_extra.log.txt"
+    slice_file.write_text("【附件】extra.log\nERROR nvme timeout\n", encoding="utf-8")
+    manifest = [
+        {
+            "name": "extra.log",
+            "source": "upload",
+            "kind": "text",
+            "path": str(tmp_path / "rawlogs" / "B1" / "extra.log"),
+            "size_bytes": 42,
+            "sha256": "a" * 64,
+            "slice_path": "attachments/01_extra.log.txt",
+            "truncated": False,
+            "hash": "stale-hash",
+        },
+        {
+            "name": "shot.png",
+            "source": "upload",
+            "kind": "image",
+            "path": str(tmp_path / "rawlogs" / "B1" / "shot.png"),
+            "size_bytes": 99,
+            "sha256": "b" * 64,
+            "slice_path": None,
+            "truncated": False,
+            "hash": None,
+        },
+    ]
+    (round_dir / "attachments.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    artifacts = load_l1_artifacts(data_dir, "s9", 2)
+    assert artifacts.slices["attachments/01_extra.log.txt"].startswith("【附件】")
+    uploads = [e for e in artifacts.referenced_logs if e["source"] == "upload"]
+    assert uploads[0]["hash"] == hashlib.sha256(slice_file.read_bytes()).hexdigest()
+    assert uploads[1]["hash"] is None
+
+    prompt = build_master_prompt(
+        _ctx(slices=artifacts.slices, referenced_logs=tuple(artifacts.referenced_logs))
+    )
+    assert "attachments/01_extra.log.txt" in prompt
+    assert uploads[0]["hash"] in prompt
+    assert "upload/text" in prompt
+    assert "无可读文本切片" in prompt
+
+
+def test_attachment_prompt_injection_is_budget_limited() -> None:
+    content = "HEAD LINE\n" + ("ERROR filler line\n" * 8000) + "TAIL MARKER\n"
+    ctx = _ctx(
+        slices={"attachments/01_big.txt": content},
+        referenced_logs=(
+            {
+                "name": "big.txt",
+                "source": "upload",
+                "kind": "text",
+                "slice_path": "attachments/01_big.txt",
+                "hash": "c" * 64,
+            },
+        ),
+    )
+    prompt = build_master_prompt(ctx)
+    assert "提示词预算截断" in prompt
+    assert "attachments/01_big.txt" in prompt
+    assert "TAIL MARKER" in prompt
+    assert len(prompt.encode("utf-8")) < 200_000

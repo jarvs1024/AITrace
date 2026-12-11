@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from aitrace.cleaning.attachments import AttachmentDoc
 from aitrace.cleaning.slicer import Slice, Slices
 
 _WINDOW_FILES = {
@@ -14,6 +17,7 @@ _WINDOW_FILES = {
     "error_window": "error_window.txt",
     "tail": "tail.txt",
 }
+_ATTACHMENTS_DIR = "attachments"
 
 
 @dataclass
@@ -36,6 +40,7 @@ class ArtifactWriter:
         slices: Slices,
         metrics: dict[str, Any],
         now: datetime | None,
+        attachments: Sequence[AttachmentDoc] = (),
     ) -> ArtifactSet:
         round_dir = self._data_dir / "evidence" / session_id / f"round_{round_no}"
         round_dir.mkdir(parents=True, exist_ok=True)
@@ -66,6 +71,23 @@ class ArtifactWriter:
                     "hash": digest,
                 }
             )
+        attach_entries = self._write_attachments(round_dir, attachments)
+        artifacts.referenced_logs.extend(attach_entries)
+        if attach_entries:
+            summary = {
+                **summary,
+                "attachments": [
+                    {
+                        "name": entry["name"],
+                        "kind": entry["kind"],
+                        "size_bytes": entry["size_bytes"],
+                        "sha256": entry["sha256"],
+                        "slice_path": entry.get("slice_path"),
+                        "truncated": entry.get("truncated", False),
+                    }
+                    for entry in attach_entries
+                ],
+            }
         summary_path = round_dir / "summary.json"
         summary_path.write_text(
             json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
@@ -79,6 +101,48 @@ class ArtifactWriter:
         artifacts.paths["metrics"] = metrics_path
         artifacts.metrics = final_metrics
         return artifacts
+
+    def _write_attachments(
+        self, round_dir: Path, attachments: Sequence[AttachmentDoc]
+    ) -> list[dict[str, Any]]:
+        if not attachments:
+            return []
+        attach_dir = round_dir / _ATTACHMENTS_DIR
+        attach_dir.mkdir(parents=True, exist_ok=True)
+        entries: list[dict[str, Any]] = []
+        for index, doc in enumerate(attachments, start=1):
+            entry: dict[str, Any] = {
+                "name": doc.name,
+                "source": "upload",
+                "kind": doc.kind,
+                "path": doc.source_path,
+                "size_bytes": doc.original_size,
+                "sha256": doc.sha256,
+                "slice_path": None,
+                "truncated": doc.truncated,
+                "hash": None,
+            }
+            if doc.text is not None:
+                filename = f"{index:02d}_{_safe_name(doc.name)}.txt"
+                slice_path = f"{_ATTACHMENTS_DIR}/{filename}"
+                path = attach_dir / filename
+                path.write_text(doc.text, encoding="utf-8")
+                entry["slice_path"] = slice_path
+                entry["size_bytes_slice"] = path.stat().st_size
+                entry["hash"] = hashlib.sha256(path.read_bytes()).hexdigest()
+            if doc.note:
+                entry["note"] = doc.note
+            entries.append(entry)
+        manifest = round_dir / "attachments.json"
+        manifest.write_text(
+            json.dumps(entries, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        return entries
+
+
+def _safe_name(name: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._")
+    return (cleaned or "attachment")[:64]
 
 
 def _with_compression(metrics: dict[str, Any]) -> dict[str, Any]:

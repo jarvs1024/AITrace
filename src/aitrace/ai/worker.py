@@ -304,7 +304,9 @@ class AIWorker:
             conclusion = validate_conclusion(
                 payload,
                 allowed_categories=profile.root_cause_enum,
-                valid_hashes={entry["hash"] for entry in artifacts.referenced_logs},
+                valid_hashes={
+                    entry["hash"] for entry in artifacts.referenced_logs if entry.get("hash")
+                },
             )
         except ConclusionValidationError as exc:
             raise _Terminal("VALIDATION_FAILED", str(exc)) from exc

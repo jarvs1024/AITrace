@@ -170,3 +170,38 @@ def test_ready_flow_finishes_ready_without_report(db_session, tmp_path: Path) ->
     ).scalar_one()
     assert session_row.stable_fingerprint is not None
     assert (tmp_path / "evidence" / session_id / "round_1" / "summary.json").is_file()
+
+
+def test_uploaded_attachments_become_upload_slices(db_session, tmp_path: Path) -> None:
+    import json
+
+    for name in ("test", "uart", "dmesg", "scheduler"):
+        (tmp_path / f"{name}.txt").write_text(load_golden(name), encoding="utf-8")
+    session_id = _setup(db_session, tmp_path)
+    attach = tmp_path / "rawlogs" / "BATCH-20261120-0089" / "uploads" / "A-1_extra.log"
+    attach.parent.mkdir(parents=True)
+    attach.write_text("boot ok\nERROR nvme timeout on reset\n" * 4, encoding="utf-8")
+    task = db_session.execute(
+        select(TaskQueue).where(
+            TaskQueue.session_id == session_id,
+            TaskQueue.task_type == "case_clean",
+        )
+    ).scalar_one()
+    task.payload = {**task.payload, "attach_paths": [str(attach)]}
+    now = datetime(2026, 11, 26, 8, 0, 0, tzinfo=UTC)
+    assert _worker(db_session, tmp_path, now) == 1
+
+    round_dir = tmp_path / "evidence" / session_id / "round_1"
+    slice_files = sorted((round_dir / "attachments").glob("*.txt"))
+    assert len(slice_files) == 1
+    assert "ERROR nvme timeout on reset" in slice_files[0].read_text(encoding="utf-8")
+    round_row = db_session.execute(select(Round).where(Round.session_id == session_id)).scalar_one()
+    report = db_session.get(Report, round_row.report_id)
+    uploads = [e for e in report.referenced_logs if e["source"] == "upload"]
+    assert len(uploads) == 1
+    assert uploads[0]["kind"] == "text"
+    assert uploads[0]["slice_path"] == f"attachments/{slice_files[0].name}"
+    assert uploads[0]["hash"]
+    summary = json.loads((round_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary["attachments"][0]["name"] == "A-1_extra.log"
+    assert summary["attachments"][0]["truncated"] is False

@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from aitrace.callback.enqueue import enqueue_result
 from aitrace.cleaning.artifacts import ArtifactWriter
+from aitrace.cleaning.attachments import clean_attachments
 from aitrace.cleaning.pipeline import PipelineOutcome, run_pipeline
 from aitrace.cleaning.registry import CleaningRegistry
 from aitrace.cleaning.rules import RuleSet
@@ -194,6 +195,10 @@ class CleaningWorker:
             return self._fail(session, task, round_row, outcome, finished)
         session_row.stable_fingerprint = outcome.stable_fp
         round_row.exact_fingerprint = outcome.exact_fp
+        attach_docs = clean_attachments(
+            [str(p) for p in (task.payload or {}).get("attach_paths") or []],
+            data_dir=data_dir,
+        )
         writer = ArtifactWriter(data_dir)
         artifacts = writer.write(
             task.session_id,
@@ -202,6 +207,7 @@ class CleaningWorker:
             slices=outcome.slices,
             metrics=outcome.metrics,
             now=now,
+            attachments=attach_docs,
         )
         # 清洗步骤随 L1 产物落盘：AI 路径的报告由 AI worker 生成，
         # 需要这里提供的分阶段耗时才能合并成完整步骤链。

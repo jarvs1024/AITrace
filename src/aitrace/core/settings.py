@@ -51,6 +51,7 @@ _FIELD_LABELS = {
     "queue.aging_interval_seconds": "优先级老化间隔",
     "storage.data_dir": "数据根目录",
     "storage.max_attachment_bytes": "附件大小上限",
+    "storage.max_attachments_per_session": "单会话附件数量上限",
     "storage.profile_domains_dir": "领域画像目录",
     "storage.l2_quota_bytes": "L2 原始日志容量配额",
     "storage.l1_ttl_days": "证据保留天数（L1 TTL）",
@@ -144,7 +145,8 @@ class QueueSettings(BaseModel):
 class StorageSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
     data_dir: Path = Path("data")
-    max_attachment_bytes: int = Field(default=50 * 1024 * 1024, ge=1024 * 1024)
+    max_attachment_bytes: int = Field(default=20 * 1024 * 1024, ge=1024 * 1024)
+    max_attachments_per_session: int = Field(default=30, ge=1)
     attachment_allowed_media_types: list[str] = Field(
         default_factory=lambda: [
             "text/plain",

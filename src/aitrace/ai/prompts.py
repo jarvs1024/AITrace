@@ -10,6 +10,9 @@ from typing import Any
 from aitrace.profiles.models import DomainProfile
 
 _WINDOW_FILES = {"baseline": "baseline.txt", "error_window": "error_window.txt", "tail": "tail.txt"}
+_ATTACHMENT_PREFIX = "attachments/"
+_ATTACH_FILE_INJECT_BYTES = 64 * 1024
+_ATTACH_TOTAL_INJECT_BYTES = 256 * 1024
 
 
 @dataclass(frozen=True)
@@ -49,6 +52,24 @@ def load_l1_artifacts(data_dir: Path, session_id: str, round_no: int) -> L1Artif
                 "hash": hashlib.sha256(path.read_bytes()).hexdigest(),
             }
         )
+    attachments_manifest = round_dir / "attachments.json"
+    if attachments_manifest.is_file():
+        for entry in json.loads(attachments_manifest.read_text(encoding="utf-8")):
+            slice_path = entry.get("slice_path")
+            if slice_path:
+                path = round_dir / slice_path
+                if not path.is_file():
+                    continue
+                slices[slice_path] = path.read_text(encoding="utf-8", errors="replace")
+                referenced_logs.append(
+                    {
+                        **entry,
+                        "hash": hashlib.sha256(path.read_bytes()).hexdigest(),
+                        "size_bytes_slice": path.stat().st_size,
+                    }
+                )
+            else:
+                referenced_logs.append(dict(entry))
     return L1Artifacts(
         summary=summary,
         metrics=metrics,
@@ -78,8 +99,60 @@ def hints_from_task_payload(payload: dict[str, Any]) -> tuple[str, ...]:
         hints.append(f"工程师重诊提示：{hint}（仅作排查方向，不构成证据）")
     paths = [str(p) for p in payload.get("attach_paths") or []]
     if paths:
-        hints.append("本轮上传的附件路径（可用 Read 工具查阅）：" + "、".join(paths))
+        hints.append(
+            "本轮上传的附件已清洗为证据切片（见切片清单 attachments/ 条目）；"
+            "原文件路径（可用 Read 工具查阅）：" + "、".join(paths)
+        )
     return tuple(hints)
+
+
+def _manifest_line(entry: dict[str, Any]) -> str:
+    name = str(entry.get("name") or "?")
+    source = str(entry.get("source") or "delivery")
+    slice_path = entry.get("slice_path") or name
+    digest = entry.get("hash")
+    if digest:
+        extra = ""
+        if source == "upload":
+            kind = entry.get("kind") or "text"
+            extra = f"，upload/{kind}"
+            if entry.get("truncated"):
+                extra += "，已截断"
+        return f"- {slice_path}（{name}，来源 {source}{extra}）SHA-256: {digest}"
+    original = entry.get("sha256")
+    kind = entry.get("kind") or "unknown"
+    return (
+        f"- {name}（来源 {source}/{kind}，无可读文本切片，仅登记元数据；"
+        f"原文件 SHA-256: {original or '未知'}）"
+    )
+
+
+def _render_slices(slices: dict[str, str]) -> str:
+    """附件切片按提示词预算二次压缩（单文件 64KB、附件总量 256KB）；
+    完整清洗产物仍在盘上，可经 slice_path 用 Read 工具查阅。"""
+    parts: list[str] = []
+    remaining = _ATTACH_TOTAL_INJECT_BYTES
+    for window, content in slices.items():
+        if window.startswith(_ATTACHMENT_PREFIX):
+            allow = min(_ATTACH_FILE_INJECT_BYTES, remaining)
+            content = _shrink_for_prompt(content, allow, window)
+            remaining = max(remaining - min(len(content.encode("utf-8")), allow), 0)
+        parts.append(f"[{window}]\n{content}")
+    return "\n\n".join(parts)
+
+
+def _shrink_for_prompt(content: str, allow: int, window: str) -> str:
+    raw = content.encode("utf-8")
+    if len(raw) <= allow:
+        return content
+    marker = (f"\n... [提示词预算截断，完整内容见 {window}，可用 Read 工具读取] ...\n").encode()
+    if allow <= len(marker):
+        return f"... [提示词预算截断，完整内容见 {window}] ..."
+    head_size = (allow - len(marker)) * 3 // 4
+    tail_size = allow - len(marker) - head_size
+    head = raw[:head_size].decode("utf-8", errors="ignore")
+    tail = raw[-tail_size:].decode("utf-8", errors="ignore") if tail_size > 0 else ""
+    return head + marker.decode("utf-8") + tail
 
 
 def _memory_line(m: dict[str, Any]) -> str:
@@ -90,17 +163,10 @@ def _memory_line(m: dict[str, Any]) -> str:
 
 def build_master_prompt(ctx: AnalysisContext) -> str:
     categories = "、".join(ctx.profile.root_cause_enum)
-    slices_text = "\n\n".join(f"[{window}]\n{content}" for window, content in ctx.slices.items())
+    slices_text = _render_slices(ctx.slices)
     # 输出契约要求 evidence.slice_hash 引用真实 L1 切片哈希：必须把清单交给模型，
     # 否则模型无从得知只能回 None 被校验判死（真实 CN 链实测）。
-    hash_by_file = {
-        str(entry.get("name") or ""): str(entry.get("hash") or "")
-        for entry in ctx.referenced_logs
-    }
-    manifest = "\n".join(
-        f"- {window}.txt SHA-256: {hash_by_file.get(f'{window}.txt') or '（未知）'}"
-        for window in ctx.slices
-    ) or "（无）"
+    manifest = "\n".join(_manifest_line(entry) for entry in ctx.referenced_logs) or "（无）"
     hints = ctx.hints or tuple()
     hint_block = "\n".join(f"- {h}" for h in hints) or "（无）"
     memory_block = "\n".join(_memory_line(m) for m in ctx.memory_hits) or "（无）"

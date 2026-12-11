@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 from aitrace.cleaning.artifacts import ArtifactWriter
+from aitrace.cleaning.attachments import AttachmentDoc
 from aitrace.cleaning.slicer import Slice, Slices
 
 
@@ -67,3 +68,51 @@ def test_overwrite_is_idempotent(tmp_path: Path) -> None:
     second = writer.write("S-3", 1, summary={}, slices=slices, metrics={}, now=None)  # type: ignore[arg-type]
     assert first.paths == second.paths
     assert first.referenced_logs == second.referenced_logs
+
+
+def test_attachment_docs_become_upload_slices(tmp_path: Path) -> None:
+    writer = ArtifactWriter(tmp_path)
+    docs = [
+        AttachmentDoc(
+            name="extra.log",
+            kind="text",
+            source_path=str(tmp_path / "rawlogs" / "B1" / "extra.log"),
+            original_size=42,
+            sha256="a" * 64,
+            text="【附件】extra.log\nERROR nvme timeout\n",
+            truncated=False,
+        ),
+        AttachmentDoc(
+            name="shot.png",
+            kind="image",
+            source_path=str(tmp_path / "rawlogs" / "B1" / "shot.png"),
+            original_size=99,
+            sha256="b" * 64,
+            note="图片附件当前不支持多模态解读",
+        ),
+    ]
+    artifacts = writer.write(
+        "S-4",
+        1,
+        summary={"status": "ready"},
+        slices=Slices(full=True),
+        metrics={},
+        now=None,  # type: ignore[arg-type]
+        attachments=docs,
+    )
+    round_dir = tmp_path / "evidence" / "S-4" / "round_1"
+    slice_file = round_dir / "attachments" / "01_extra.log.txt"
+    assert slice_file.is_file()
+    assert "ERROR nvme timeout" in slice_file.read_text(encoding="utf-8")
+    entries = json.loads((round_dir / "attachments.json").read_text(encoding="utf-8"))
+    assert entries[0]["slice_path"] == "attachments/01_extra.log.txt"
+    assert entries[0]["hash"] == hashlib.sha256(slice_file.read_bytes()).hexdigest()
+    assert entries[0]["source"] == "upload"
+    assert entries[1]["slice_path"] is None
+    uploads = [e for e in artifacts.referenced_logs if e["source"] == "upload"]
+    assert len(uploads) == 2
+    assert uploads[0]["kind"] == "text" and uploads[0]["hash"]
+    assert uploads[1]["kind"] == "image" and uploads[1]["hash"] is None
+    stored = json.loads((round_dir / "summary.json").read_text(encoding="utf-8"))
+    assert stored["attachments"][0]["name"] == "extra.log"
+    assert stored["attachments"][1]["kind"] == "image"

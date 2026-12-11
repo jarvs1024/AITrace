@@ -66,6 +66,7 @@ def rediagnose(
     session: Annotated[Session, Depends(get_session)],
     clock: Annotated[SystemClock, Depends(get_clock)],
     ids: Annotated[UuidIdGenerator, Depends(get_ids)],
+    settings: Annotated[Settings, Depends(get_settings)],
 ) -> RediagnoseResponse:
     record = session.get(SessionModel, session_id)
     if record is None:
@@ -94,14 +95,19 @@ def rediagnose(
         .limit(1)
     ).scalar_one_or_none()
     base_payload = dict(prev_task.payload or {}) if prev_task is not None else {}
-    attach_paths = [
-        str(row.path)
-        for row in session.execute(
-            select(Attachment)
-            .where(Attachment.session_id == session_id, Attachment.round_no == new_round_no)
-            .order_by(Attachment.created_at.asc())
-        ).scalars()
-    ]
+    # 重诊继承会话全部历史附件（跨轮、按 sha256 去重），路径转绝对路径：
+    # 清洗与提示词读取都以数据目录为根，相对路径在 runtime 目录下读不到。
+    attach_paths: list[str] = []
+    seen_sha: set[str] = set()
+    for row in session.execute(
+        select(Attachment)
+        .where(Attachment.session_id == session_id)
+        .order_by(Attachment.round_no.asc(), Attachment.created_at.asc())
+    ).scalars():
+        if row.sha256 in seen_sha:
+            continue
+        seen_sha.add(row.sha256)
+        attach_paths.append(str((settings.storage.data_dir / row.path).resolve()))
     payload = {
         **base_payload,
         "hint": body.hint,
@@ -185,6 +191,26 @@ async def upload_attachment(
             "禁止上传可执行内容",
             http_status=422,
         )
+    digest = hashlib.sha256(data).hexdigest()
+    existing = list(
+        session.execute(select(Attachment).where(Attachment.session_id == session_id)).scalars()
+    )
+    for row in existing:
+        if row.sha256 == digest:
+            # 同一会话内容级去重：重复上传直接返回既有附件，不新增轮次负担
+            return AttachmentUploadResponse(
+                attachment_id=row.attachment_id,
+                path=row.path,
+                size_bytes=row.size_bytes,
+                sha256=row.sha256,
+            )
+    max_count = settings.storage.max_attachments_per_session
+    if len(existing) >= max_count:
+        raise AitraceError(
+            "ATTACHMENT_LIMIT_EXCEEDED",
+            f"单会话附件数量超限：当前 {len(existing)} 个，上限 {max_count} 个",
+            http_status=422,
+        )
     original_name = Path(file.filename or "attachment").name
     attachment_id = ids.new("A")
     relative = f"rawlogs/{record.batch_id}/uploads/{attachment_id}_{original_name}"
@@ -200,7 +226,7 @@ async def upload_attachment(
             media_type=media_type,
             path=relative,
             size_bytes=len(data),
-            sha256=hashlib.sha256(data).hexdigest(),
+            sha256=digest,
             uploaded_by=uploaded_by,
             created_at=now,
         )
@@ -210,5 +236,5 @@ async def upload_attachment(
         attachment_id=attachment_id,
         path=relative,
         size_bytes=len(data),
-        sha256=hashlib.sha256(data).hexdigest(),
+        sha256=digest,
     )
