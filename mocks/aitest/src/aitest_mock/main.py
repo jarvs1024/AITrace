@@ -18,6 +18,10 @@ _READ_TOKEN = os.getenv("AITEST_READ_TOKEN", "mock-read-token")
 _SCENARIO = Path(__file__).resolve().parents[2] / "scenarios" / "default.yaml"
 _LOGS_ROOT = Path(__file__).resolve().parents[2] / "logs"
 _INDEX_HTML = Path(__file__).resolve().parent / "index.html"
+_ASSETS = {
+    "mock.css": "text/css; charset=utf-8",
+    "mock.js": "application/javascript; charset=utf-8",
+}
 _WEBHOOK_BASE = os.getenv("AITEST_MOCK_WEBHOOK_BASE", "http://127.0.0.1:8002")
 _callbacks: list[dict[str, Any]] = []
 _deliveries: list[dict[str, Any]] = []
@@ -118,7 +122,18 @@ def _build_delivery_payload(
 
 @app.get("/", response_class=HTMLResponse)
 def index() -> HTMLResponse:
-    return HTMLResponse(_INDEX_HTML.read_text(encoding="utf-8"))
+    return HTMLResponse(
+        _INDEX_HTML.read_text(encoding="utf-8"), headers={"Cache-Control": "no-store"}
+    )
+
+
+@app.get("/static/{name}")
+def static_asset(name: str) -> Response:
+    media_type = _ASSETS.get(name)
+    if media_type is None:
+        raise MockApiError(404, "ASSET_NOT_FOUND", "静态资源不存在")
+    content = (Path(__file__).resolve().parent / name).read_text(encoding="utf-8")
+    return Response(content=content, media_type=media_type, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/v1/health")

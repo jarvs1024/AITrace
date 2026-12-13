@@ -245,12 +245,26 @@ def test_status_proxy_reports_502_when_aitrace_unreachable(monkeypatch: Any) -> 
 def test_index_serves_demo_page() -> None:
     with TestClient(app) as client:
         response = client.get("/")
+        script = client.get("/static/mock.js")
+        styles = client.get("/static/mock.css")
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/html")
-    assert 'id="deliver-btn"' in response.text
-    assert 'id="product-filter"' in response.text
-    assert "/api/v1/aitest/aitrace/feedback" in response.text
-    assert "/rediagnose" in response.text
+    assert response.headers["cache-control"] == "no-store"
+    assert 'id="view-tasks"' in response.text
+    assert 'id="view-batch"' in response.text
+    assert 'id="drawer-root"' in response.text
+    assert 'src="/static/mock.js"' in response.text
+    assert 'href="/static/mock.css"' in response.text
+
+    assert script.status_code == 200
+    assert script.headers["content-type"].startswith("application/javascript")
+    assert script.headers["cache-control"] == "no-store"
+    assert "/api/v1/aitest/aitrace/feedback" in script.text
+    assert "/rediagnose" in script.text
+
+    assert styles.status_code == 200
+    assert styles.headers["content-type"].startswith("text/css")
+    assert styles.headers["cache-control"] == "no-store"
 
 
 # --- 六大看板、两态反馈与重诊代理（spec FR6/FR7/FR9：aitest 平台页同源呈现） ---
