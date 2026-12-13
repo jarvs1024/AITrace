@@ -21,7 +21,7 @@ def _settings(tmp_path, **updates) -> Settings:
         runtime={"enabled": False},
         monitor={"enabled": False},
     )
-    values = {"storage": StorageSettings(data_dir=tmp_path / "data")}
+    values = {"storage": StorageSettings(data_dir=tmp_path / "data", l2_quota_bytes=8 * 1024**3)}
     values.update(updates)
     return base.model_copy(update=values)
 

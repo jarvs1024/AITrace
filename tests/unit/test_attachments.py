@@ -19,9 +19,7 @@ def _write(tmp_path: Path, name: str, data: bytes) -> Path:
 
 
 def test_text_attachment_is_sanitized_and_collapsed(tmp_path: Path) -> None:
-    content = (
-        b"\x1b[31mERROR\x1b[0m nvme timeout\r\n" + b"spam line\n" * 5 + b"tail line\n"
-    )
+    content = b"\x1b[31mERROR\x1b[0m nvme timeout\r\n" + b"spam line\n" * 5 + b"tail line\n"
     path = _write(tmp_path, "extra.log", content)
     docs = clean_attachments([str(path)], data_dir=tmp_path)
     assert len(docs) == 1

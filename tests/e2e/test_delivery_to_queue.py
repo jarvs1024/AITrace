@@ -187,6 +187,7 @@ def full_chain() -> Iterator[Chain]:
             "AITRACE_SERVICE_TOKEN": "dev-service-token",
             "AITRACE_DATABASE__DSN": TEST_DB_URL,
             "AITRACE_RUNTIME__ENABLED": "false",  # M1 e2e 只断言 QUEUED，禁止调度循环抢跑
+            "AITRACE_STORAGE__L2_QUOTA_BYTES": str(8 * 1024**3),
         },
     )
     mock_port = _free_port()

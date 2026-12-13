@@ -64,9 +64,7 @@ def build_slices(
         # 小日志全量保留：把全部正文作为单一切片交付 AI。
         # 若返回空 Slices(full=True)，下游产物无任何日志正文，而提示词仍要求
         # 引用切片 SHA-256——实测模型只能回空证据或 slice_hash=None 被校验判死。
-        full_lines = [
-            f"{source}:{line}" for source, ps in parsed.items() for line in ps.raw_lines
-        ]
+        full_lines = [f"{source}:{line}" for source, ps in parsed.items() for line in ps.raw_lines]
         return Slices(error_window=_mk("combined", "error_window", full_lines), full=True)
     before = anchor.ts_utc - timedelta(seconds=params.first_error_before_s)
     after = anchor.ts_utc + timedelta(seconds=params.first_error_after_s)

@@ -81,10 +81,9 @@ def test_extract_json_takes_last_object_when_extra_data_follows() -> None:
     assert extract_json('{"root_cause_category": "OTHER"}{"root_cause_category": "FW_DEFECT"}') == {
         "root_cause_category": "FW_DEFECT"
     }
-    assert (
-        extract_json('{"root_cause_category": "OTHER"} 以上为初步判断。')
-        == {"root_cause_category": "OTHER"}
-    )
-    assert extract_json("结论：\n{\"root_cause_category\": \"HW_DEFECT\"}\n补充说明。") == {
+    assert extract_json('{"root_cause_category": "OTHER"} 以上为初步判断。') == {
+        "root_cause_category": "OTHER"
+    }
+    assert extract_json('结论：\n{"root_cause_category": "HW_DEFECT"}\n补充说明。') == {
         "root_cause_category": "HW_DEFECT"
     }

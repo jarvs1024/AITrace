@@ -8,7 +8,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
-from aitrace.core.settings import DatabaseSettings, RuntimeSettings, Settings
+from aitrace.core.settings import DatabaseSettings, RuntimeSettings, Settings, StorageSettings
 
 TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL")
 
@@ -22,7 +22,8 @@ RESTART IDENTITY CASCADE
 
 
 @pytest.fixture
-def test_settings() -> Settings:
+def test_settings(tmp_path) -> Settings:
+    # 显式配额隔离宿主机磁盘水位：否则近满盘机器会把投递判为 507。
     return Settings(
         service_token=SecretStr("test-service-token"),
         database=DatabaseSettings(
@@ -30,6 +31,7 @@ def test_settings() -> Settings:
             or "postgresql+psycopg://aitrace:aitrace@127.0.0.1:5432/aitrace_test"
         ),
         runtime=RuntimeSettings(enabled=False),
+        storage=StorageSettings(data_dir=tmp_path / "data", l2_quota_bytes=8 * 1024**3),
     )
 
 

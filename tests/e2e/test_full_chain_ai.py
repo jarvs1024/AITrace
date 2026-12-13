@@ -148,6 +148,7 @@ def chain(tmp_path_factory) -> Iterator[Chain]:
             "AITRACE_AI__FAKE_SCENARIO_FILE": str(ROOT / "tests/fixtures/ai_fake_scenario.json"),
             "AITRACE_AI__PAUSE_BACKOFF_BASE_SECONDS": "1",
             "AITRACE_STORAGE__DATA_DIR": str(data_dir),
+            "AITRACE_STORAGE__L2_QUOTA_BYTES": str(8 * 1024**3),
             "AITRACE_STORAGE__PROFILE_DOMAINS_DIR": str(ROOT / "deploy/config/domains"),
             "AITRACE_STORAGE__CUTOFF_RULES_FILE": str(ROOT / "deploy/config/rules/cutoff.yaml"),
             "AITRACE_AITEST__BASE_URL": f"http://127.0.0.1:{mock_port}",

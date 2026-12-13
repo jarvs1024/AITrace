@@ -39,6 +39,7 @@ def _storage_settings(
             data_dir=tmp_path,
             max_attachment_bytes=max_attachment_bytes,
             max_attachments_per_session=max_attachments_per_session,
+            l2_quota_bytes=8 * 1024**3,
         ),
     )
 

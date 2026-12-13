@@ -214,7 +214,7 @@ class AIWorker:
         finally:
             shutil.rmtree(runtime_dir, ignore_errors=True)
             session.flush()
-        return 1
+        return
 
     def _execute(
         self,
