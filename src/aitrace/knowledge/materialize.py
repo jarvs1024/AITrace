@@ -21,6 +21,12 @@ def _namespace_stem(domain_id: str) -> str:
 
 
 class MemoryMaterializeWorker:
+    """热记忆物化：把案例库投影成 Top N 热文件（落盘 + memory_hot_file 表）。
+
+    定位是**导出/审计快照**，不作为运行时注入源：AI 预筛以 case_library 为准，
+    热文件删除不影响诊断（已验证）；看板命中率同样直接读库。
+    """
+
     def __init__(
         self, queue: QueueRepository, *, top_n: int = 200, metrics: MetricsRegistry | None = None
     ) -> None:

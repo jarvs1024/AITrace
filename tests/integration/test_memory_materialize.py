@@ -10,7 +10,7 @@ from aitrace.ai.prompts import AnalysisContext, build_master_prompt
 from aitrace.core.enums import QueueState, TaskType
 from aitrace.knowledge.materialize import MemoryMaterializeWorker
 from aitrace.knowledge.prescreen import prescreen_case_library
-from aitrace.persistence.models import CaseLibrary, MemoryHotFile, TaskQueue
+from aitrace.persistence.models import CaseContribution, CaseLibrary, MemoryHotFile, TaskQueue
 from aitrace.persistence.repositories.queue import QueueRepository
 from aitrace.profiles.models import DomainProfile
 from aitrace.scheduling.types import NewTask
@@ -219,3 +219,79 @@ def test_master_prompt_includes_prescreen_hit_and_observing_marker() -> None:
     prompt = build_master_prompt(ctx)
     assert "初始化时序改为 T0+200ms" in prompt
     assert "观察期" in prompt
+
+
+def _seed_lesson_contribution(
+    db,
+    *,
+    fp: str = "fp-g",
+    session_id: str = "S-g",
+    observation_hits: int = 0,
+    created_at: datetime = NOW,
+) -> None:
+    db.add(
+        CaseContribution(
+            domain_id=DOMAIN,
+            stable_fingerprint=fp,
+            session_id=session_id,
+            round_no=1,
+            feedback_version=1,
+            kind="lesson",
+            status="active",
+            report_id=f"RP-{session_id}",
+            category="TEST_ENV_ERROR",
+            ai_conclusion="固件状态机死锁",
+            correction="初始化时序改为 T0+200ms",
+            evidence_summary="u0: assert",
+            observation_hits=observation_hits,
+            created_at=created_at,
+            updated_at=created_at,
+        )
+    )
+    db.flush()
+
+
+def test_observation_counter_downshifts_and_graduates(db_session) -> None:
+    _seed_cl(
+        db_session,
+        fp="fp-g",
+        status="observing",
+        correction="初始化时序改为 T0+200ms",
+    )
+    _seed_lesson_contribution(db_session)
+    observations = [
+        prescreen_case_library(
+            db_session,
+            domain_id=DOMAIN,
+            stable_fingerprint="fp-g",
+            round_id=f"r-{i}",
+            now=NOW,
+        )
+        for i in range(1, 7)
+    ]
+    assert [h.observing for h in observations if h is not None] == [True] * 5 + [False]
+    contribution = db_session.execute(
+        select(CaseContribution).where(CaseContribution.stable_fingerprint == "fp-g")
+    ).scalar_one()
+    row = db_session.execute(
+        select(CaseLibrary).where(CaseLibrary.stable_fingerprint == "fp-g")
+    ).scalar_one()
+    # 计数下沉到贡献行，库字段只是投影；满 5 次命中即毕业为 lesson
+    assert contribution.observation_hits == 5
+    assert row.observation_hits == 5
+    assert row.entry_status == "lesson"
+    assert row.use_hits == 6
+
+
+def test_observation_falls_back_to_library_without_contribution(db_session) -> None:
+    _seed_cl(
+        db_session, fp="fp-legacy", status="observing", correction="旧修正", observation_hits=1
+    )
+    hit = prescreen_case_library(
+        db_session, domain_id=DOMAIN, stable_fingerprint="fp-legacy", round_id="r-l", now=NOW
+    )
+    assert hit is not None and hit.observing is True
+    row = db_session.execute(
+        select(CaseLibrary).where(CaseLibrary.stable_fingerprint == "fp-legacy")
+    ).scalar_one()
+    assert row.observation_hits == 2

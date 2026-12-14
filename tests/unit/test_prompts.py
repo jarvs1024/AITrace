@@ -218,3 +218,9 @@ def test_attachment_prompt_injection_is_budget_limited() -> None:
     assert "attachments/01_big.txt" in prompt
     assert "TAIL MARKER" in prompt
     assert len(prompt.encode("utf-8")) < 200_000
+
+
+def test_profile_prompt_template_is_prepended_when_configured() -> None:
+    template = "【企业级指令】优先核对固件状态机与掉盘时序。"
+    ctx = _ctx(profile=_PROFILE.model_copy(update={"prompt_template": template}))
+    assert build_master_prompt(ctx).startswith(template)

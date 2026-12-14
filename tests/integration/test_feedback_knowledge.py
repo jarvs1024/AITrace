@@ -434,3 +434,47 @@ def test_valid_requires_report(test_settings: Settings, db_session) -> None:
     assert response.status_code == 400
     assert response.json()["code"] == "FEEDBACK_NO_REPORT"
     assert "报告" in response.json()["message"]
+
+
+def test_observation_progress_survives_feedback_projection(
+    test_settings: Settings, db_session
+) -> None:
+    # 回归：观察计数必须落在教训贡献行上，后续任何反馈投影不得把进度冲回 0
+    from aitrace.knowledge.prescreen import prescreen_case_library
+
+    _seed(db_session, sess_id="S-fb-1")
+    _seed(db_session, sess_id="S-fb-2", case_id="CASE-FB2")
+    with TestClient(create_app(test_settings)) as client:
+        lesson = _post(
+            client,
+            session_id="S-fb-1",
+            action="INVALID",
+            correction={"root_cause_category": "TEST_ENV_ERROR", "reason": "转接卡松动"},
+        )
+        assert lesson.status_code == 200
+        db_session.expire_all()
+        for i in range(3):
+            prescreen_case_library(
+                db_session,
+                domain_id=DOMAIN,
+                stable_fingerprint="fp-fb-abc",
+                round_id=f"prescreen-{i}",
+                now=NOW,
+            )
+        db_session.commit()
+        # 另一会话同指纹 VALID 触发投影重算（不撤回 S-fb-1 的教训贡献）
+        valid = _post(client, session_id="S-fb-2", case_id="CASE-FB2", action="VALID")
+        assert valid.status_code == 200
+    db_session.expire_all()
+    entry = db_session.execute(
+        select(CaseLibrary).where(CaseLibrary.stable_fingerprint == "fp-fb-abc")
+    ).scalar_one()
+    assert entry.entry_status == "observing"
+    assert entry.observation_hits == 3
+    contribution = db_session.execute(
+        select(CaseContribution).where(
+            CaseContribution.session_id == "S-fb-1",
+            CaseContribution.status == "active",
+        )
+    ).scalar_one()
+    assert contribution.observation_hits == 3

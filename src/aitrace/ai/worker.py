@@ -314,7 +314,7 @@ class AIWorker:
             metrics=artifacts.metrics,
             summary=artifacts.summary,
             ai_stats=ai_stats,
-            reference=self._reference_from_hit(hit, batch),
+            reference=self._reference_from_hit(hit, batch, category=conclusion.category),
             probing_done=probe_marker is not None,
             consistent=probe_marker,
         )
@@ -519,16 +519,18 @@ class AIWorker:
             referenced_logs=tuple(artifacts.referenced_logs),
         )
 
-    def _reference_from_hit(self, hit: MemoryHit | None, batch: Batch | None) -> ReferenceHit:
+    def _reference_from_hit(
+        self, hit: MemoryHit | None, batch: Batch | None, *, category: str
+    ) -> ReferenceHit:
+        # 规格 §4.2.3 ⑥：教训（过观察期）1.0 / 有效案例 0.7 / 无命中 0.5；
+        # 观察期内只作参考（0.5）；"无对照"降 0.3 仅适用于环境类结论。
         if hit is not None:
             if hit.observing:
                 return ReferenceHit(kind="observing")
             if hit.correction:
-                return ReferenceHit(kind="conflict")
-            if hit.confirm_count > 0:
                 return ReferenceHit(kind="lesson")
             return ReferenceHit(kind="valid")
-        if batch is not None and not (batch.passed_cases or []):
+        if batch is not None and not (batch.passed_cases or []) and category == "TEST_ENV_ERROR":
             return ReferenceHit(kind="none", no_control=True)
         return ReferenceHit(kind="none")
 

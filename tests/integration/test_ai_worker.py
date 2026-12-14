@@ -425,7 +425,9 @@ def _ref_dim(report: Report) -> float:
     )
 
 
-def test_worker_prescreen_lesson_scores_reference_dim_and_annotates(db_session, tmp_path) -> None:
+def test_worker_prescreen_valid_case_scores_reference_dim_and_annotates(
+    db_session, tmp_path
+) -> None:
     _task, base = _seed(db_session, tmp_path)
     _seed_case_library(db_session)
     window_hash = hashlib.sha256(
@@ -435,7 +437,7 @@ def test_worker_prescreen_lesson_scores_reference_dim_and_annotates(db_session, 
     worker.run_once(db_session, _NOW, "ai-worker-1")
     round_row = db_session.execute(select(Round).where(Round.round_id == "r1")).scalar_one()
     report = db_session.get(Report, round_row.report_id)
-    assert _ref_dim(report) == 1.0
+    assert _ref_dim(report) == 0.7  # 有效案例（无人工修正）按规格 0.7
     assert report.result["reference"]["stable_fingerprint"] == "fp-a"
     assert report.result["reference"]["observing"] is False
     from aitrace.persistence.models import CaseLibrary
@@ -462,7 +464,7 @@ def test_worker_prescreen_observing_scores_neutral(db_session, tmp_path) -> None
     assert report.result["reference"]["observing"] is True
 
 
-def test_worker_prescreen_conflict_correction_keeps_conflict_kind(db_session, tmp_path) -> None:
+def test_worker_prescreen_graduated_lesson_scores_full(db_session, tmp_path) -> None:
     _task, base = _seed(db_session, tmp_path)
     _seed_case_library(db_session, correction="初始化时序改为 T0+200ms", observation_hits=7)
     window_hash = hashlib.sha256(
@@ -472,7 +474,49 @@ def test_worker_prescreen_conflict_correction_keeps_conflict_kind(db_session, tm
     worker.run_once(db_session, _NOW, "ai-worker-1")
     round_row = db_session.execute(select(Round).where(Round.round_id == "r1")).scalar_one()
     report = db_session.get(Report, round_row.report_id)
-    assert _ref_dim(report) == 0.3
+    # 教训过观察期：人工修正方向按规格记 1.0（不再误判为 conflict 0.3）
+    assert _ref_dim(report) == 1.0
+    assert report.result["reference"]["observing"] is False
+
+
+def _result_with_category(slice_hash: str, category: str) -> dict:
+    return {
+        "root_cause_category": category,
+        "root_cause_detail": "判据不足，转人工复核",
+        "solution": None,
+        "evidence": [{"source": "uart", "slice_hash": slice_hash}],
+        "gap_note": "无对照",
+    }
+
+
+def test_worker_no_control_penalty_only_for_env_category(db_session, tmp_path) -> None:
+    _task, base = _seed(db_session, tmp_path)
+    window_hash = hashlib.sha256(
+        (base / "evidence/s1/round_1/error_window.txt").read_bytes()
+    ).hexdigest()
+    worker = _worker(
+        db_session,
+        _json_events(_result_with_category(window_hash, "TEST_ENV_ERROR")),
+        data_dir=base,
+    )
+    worker.run_once(db_session, _NOW, "ai-worker-1")
+    round_row = db_session.execute(select(Round).where(Round.round_id == "r1")).scalar_one()
+    report = db_session.get(Report, round_row.report_id)
+    assert _ref_dim(report) == 0.3  # 环境类结论且无对照
+
+
+def test_worker_no_control_keeps_neutral_for_non_env_category(db_session, tmp_path) -> None:
+    _task, base = _seed(db_session, tmp_path)
+    window_hash = hashlib.sha256(
+        (base / "evidence/s1/round_1/error_window.txt").read_bytes()
+    ).hexdigest()
+    worker = _worker(
+        db_session, _json_events(_result_with_category(window_hash, "FW_DEFECT")), data_dir=base
+    )
+    worker.run_once(db_session, _NOW, "ai-worker-1")
+    round_row = db_session.execute(select(Round).where(Round.round_id == "r1")).scalar_one()
+    report = db_session.get(Report, round_row.report_id)
+    assert _ref_dim(report) == 0.5  # 固件结论无对照仍按中性
 
 
 def _seed_batch_common(db_session, tmp_path: Path) -> tuple[TaskQueue, Path]:
