@@ -61,11 +61,19 @@ def _pg_env_parts(dsn: str) -> tuple[str, dict[str, str]]:
     return conn, env
 
 
+def _stderr_tail(stderr: str, limit: int = 400) -> str:
+    """压缩 stderr 为末几行摘要，便于在错误信息里直接定位原因。"""
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    return " | ".join(lines[-6:])[-limit:]
+
+
 def _run_silent(cmd: list[str], env: dict[str, str]) -> None:
     merged = os.environ | env
     result = subprocess.run(cmd, capture_output=True, text=True, env=merged)
     if result.returncode != 0:
-        raise BackupError(f"命令失败（返回码 {result.returncode}）：{' '.join(cmd)}")
+        tail = _stderr_tail(getattr(result, "stderr", "") or "")
+        detail = f"；stderr：{tail}" if tail else ""
+        raise BackupError(f"命令失败（返回码 {result.returncode}）：{' '.join(cmd)}{detail}")
 
 
 def _retain_backups(staging: Path, keep: int) -> list[Path]:

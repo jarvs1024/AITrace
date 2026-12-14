@@ -6,7 +6,10 @@ on:
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    # 固定 24.04：镜像自带 PostgreSQL 16 客户端，与 service 容器同版；
+    # ubuntu-latest 已是 26.04（PG18 客户端），pg_dump 17+ 写入的
+    # SET transaction_timeout 在 16 服务端恢复会报错（make ops 演练）。
+    runs-on: ubuntu-24.04
     services:
       postgres:
         image: postgres:16
